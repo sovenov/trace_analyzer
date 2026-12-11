@@ -58,6 +58,7 @@ function llmRoute(tr){
   let list;
   try { list = extractContracts(tr.records); } catch(e){ return []; }
   const keep = {channel: 1, flow: 1, llm: 1, mcp: 1, rag: 1};
+  if(tr.qualityRun) keep.llmgw = 1;
   const edges = [], seen = new Map();
   list.forEach(c => {
     if(!keep[c.kind]) return;
@@ -98,12 +99,14 @@ function llmEventLine(e, t0){
       (u ? ' · токены ' + llmNum(u.in) + ' → ' + llmNum(u.out) : '') +
       (e.ms != null ? ' · ' + llmMs(e.ms) : '') +
       (e.finish && e.finish !== 'stop' ? ' · finish=' + e.finish : '') +
+      (e.preview ? ' · краткая запись ответа' : '') +
       (e.bad ? ' · ЗАБЛОКИРОВАНО' : '');
     out.push(head);
     let calls = e.calls;
     if(typeof calls === 'string'){ try { calls = JSON.parse(calls); } catch(err){ calls = null; } }
     if(calls && calls.length){
-      calls.forEach(c => out.push(pad + '    вызывает ' + c.name + '(' + llmCut(c.args, LLM_LIMITS.callArgs) + ')'));
+      calls.forEach(c => out.push(pad + '    вызывает ' + c.name + (c.args == null
+        ? ' · аргументы не записаны' : '(' + llmCut(c.args, LLM_LIMITS.callArgs) + ')')));
       if(e.content && String(e.content).trim()) out.push(pad + '    рассуждение: ' + llmCut(e.content, LLM_LIMITS.llmText));
     } else if(e.tag === 'plan' && e.planData){
       out.push(pad + '    план: ' + llmCut(JSON.stringify(e.planData), LLM_LIMITS.llmText));
@@ -170,7 +173,7 @@ function llmTraceSection(tr, n, opts){
   const L = [];
   const q = (tr.userQs && tr.userQs.length) ? tr.userQs : (tr.userQ ? [tr.userQ] : []);
   const t0 = tr.records.length ? tr.records[0].ts : (m.from ? +m.from : 0);
-  L.push('## ' + (n ? 'Запрос ' + n + ' · ' : '') + 'traceId ' + tr.traceId);
+  L.push('## ' + (n ? 'Запрос ' + n + ' · ' : '') + (tr.qualityRun ? 'traceId прогона арбитра ' : 'traceId ') + tr.traceId);
   L.push('');
   const fio = [ctx.lastName, ctx.firstName, ctx.middleName].filter(Boolean).join(' ');
   const skill = [ctx.selectedSkill ? 'скилл ' + ctx.selectedSkill : '', ctx.selectedChip ? 'чип ' + ctx.selectedChip : ''].filter(Boolean).join(', ');
@@ -192,10 +195,12 @@ function llmTraceSection(tr, n, opts){
   facts.forEach(p => L.push('- ' + p[0] + ': ' + p[1]));
   L.push('');
 
-  L.push('### Вопрос клиента');
-  q.forEach(x => L.push('> ' + String(x.text || '').replace(/\n/g, '\n> ')));
-  if(!q.length) L.push(m.inbound ? '(текст в логах не записан: comod-adapter записывает только разделы запроса — ' + (m.inbound.sections || '—') + ')' : '(в логах не найден)');
-  L.push('');
+  if(!tr.qualityRun){
+    L.push('### Вопрос клиента');
+    q.forEach(x => L.push('> ' + String(x.text || '').replace(/\n/g, '\n> ')));
+    if(!q.length) L.push(m.inbound ? '(текст в логах не записан: comod-adapter записывает только разделы запроса — ' + (m.inbound.sections || '—') + ')' : '(в логах не найден)');
+    L.push('');
+  }
 
   const route = llmRoute(tr);
   if(route.length){
@@ -204,16 +209,17 @@ function llmTraceSection(tr, n, opts){
     L.push('');
   }
 
-  L.push('### Метрики');
+  L.push(tr.qualityRun ? '### Метрики прогона арбитра' : '### Метрики');
+  if(tr.qualityRun) L.push('Для проверки CUS и вызовов MCP по конкретной реплике нужны логи обработки сообщения клиента.', '');
   const tm = s.tokMax;
   [
     'длительность ' + (s.seconds != null ? llmSec(s.seconds) + ' с' : '—'),
     'ходов LLM ' + (s.llm || 0) + (s.tokens ? ', токенов ' + llmNum(s.tokens) + ' (вход ' + llmNum(s.tokIn || 0) + ', выход ' + llmNum(s.tokOut || 0) + ')' : ''),
     tm ? 'самый большой ход LLM: ' + llmNum(tm.tokens) + ' ток. (' + tm.title + ', +' + llmSec(tm.rel || 0) + 'с)' : '',
-    'вызовов MCP ' + (s.mcp || 0) + (s.sizes && s.sizes.mcp && s.sizes.mcp.bytes ? ', ответы MCP ' + llmNum(s.sizes.mcp.bytes) + ' байт' +
+    (tr.qualityRun ? 'вызовов MCP в прогоне арбитра ' : 'вызовов MCP ') + (s.mcp || 0) + (s.sizes && s.sizes.mcp && s.sizes.mcp.bytes ? ', ответы MCP ' + llmNum(s.sizes.mcp.bytes) + ' байт' +
       (s.sizes.mcp.max ? ' (самый большой ' + llmNum(s.sizes.mcp.max.bytes) + ' байт, ' + s.sizes.mcp.max.tool + ')' : '') : ''),
     'саб-агентов ' + (s.subs || 0) + ', вызовов core ' + (s.core || 0) + ', чанков RAG ' + (s.rag || 0),
-    'ответ ' + (tr.finalAnswer ? (tr.delivered ? 'доставлен клиенту' : 'сформирован, доставка в логах не подтверждена') : 'в логах не найден')
+    tr.qualityRun ? null : 'ответ ' + (tr.finalAnswer ? (tr.delivered ? 'доставлен клиенту' : 'сформирован, доставка в логах не подтверждена') : 'в логах не найден')
   ].filter(Boolean).forEach(x => L.push('- ' + x));
   L.push('');
 
@@ -238,20 +244,45 @@ function llmTraceSection(tr, n, opts){
     L.push('');
   }
 
-  L.push('### Что получил клиент');
-  if(tr.finalAnswer){
-    const parts = tr.answerParts && tr.answerParts.length ? tr.answerParts : [{kind: 'text', text: tr.finalAnswer}];
-    parts.forEach(p => {
-      if(p.kind === 'text') L.push(String(p.text).trim());
-      else L.push('[' + (p.kind === 'asset' ? 'карточка' : p.kind === 'chart' ? 'график' : 'кнопки') + ': ' + llmText(p.text) + ']');
-      L.push('');
-    });
-  } else { L.push('(ответ в логах не найден)'); L.push(''); }
+  if(!tr.qualityRun){
+    L.push('### Что получил клиент');
+    if(tr.finalAnswer){
+      const parts = tr.answerParts && tr.answerParts.length ? tr.answerParts : [{kind: 'text', text: tr.finalAnswer}];
+      parts.forEach(p => {
+        if(p.kind === 'text') L.push(String(p.text).trim());
+        else L.push('[' + (p.kind === 'asset' ? 'карточка' : p.kind === 'chart' ? 'график' : 'кнопки') + ': ' + llmText(p.text) + ']');
+        L.push('');
+      });
+    } else { L.push('(ответ в логах не найден)'); L.push(''); }
+  }
 
   if(tr.quality){
-    L.push('### Оценка качества (ночной прогон)');
-    L.push(llmCut(JSON.stringify(tr.quality), 1500));
+    L.push('### Оценка качества');
+    const {results, evaluatedTraceIds, dialogue, ...quality} = tr.quality;
+    if(evaluatedTraceIds && evaluatedTraceIds.length) L.push('- Оцениваемые traceId (Langfuse): ' + evaluatedTraceIds.join(', '));
+    (results || []).forEach(result => {
+      L.push('- ' + [
+        result.evaluatedTraceId || 'Оценка навыка',
+        result.status,
+        result.aggregateScore != null ? 'итоговая оценка ' + result.aggregateScore : null
+      ].filter(Boolean).join(' · '));
+      result.metrics.forEach(metric => L.push('  - ' + metric.name + ' · оценка ' + (metric.score ?? '—') +
+        (metric.rawScore == null ? '' : ' · исходный балл ' + metric.rawScore)));
+    });
+    L.push(llmCut(JSON.stringify(quality), 1500));
     L.push('');
+    if(dialogue){
+      L.push('Арбитр получил эти вопросы и ответы в тексте промпта. Для установления traceId реплики из предыдущей истории нужен её исходный трейс.', '');
+      [['Вопросы и ответы для оценки', dialogue.current], ['Предыдущая история', dialogue.history]]
+        .filter(([, pairs]) => pairs.length).forEach(([label, pairs]) => {
+          L.push('#### ' + label + ' из промптов арбитра');
+          pairs.forEach(pair => {
+            L.push('- Вопрос: ' + llmCut(pair.question, 300).replace(/\n/g, '\n  '));
+            L.push('  Ответ: ' + llmCut(pair.answer, LLM_LIMITS.chatAnswer).replace(/\n/g, '\n  '));
+          });
+          L.push('');
+        });
+    }
   }
   return L.join('\n');
 }
@@ -259,7 +290,7 @@ function llmTraceSection(tr, n, opts){
 /* which traces, in what order, and the header for the file */
 function llmBuild(scope, key){
   const date = new Date().toLocaleString('ru-RU');
-  const head = (title, what) => [
+  const head = (title, what, task = LLM_TASK) => [
     '# ' + title,
     '',
     'Выжимка логов для анализа, собрана анализатором трейсов ' + date + '. ' + what +
@@ -267,14 +298,17 @@ function llmBuild(scope, key){
     '',
     '## Задача',
     '',
-    LLM_TASK,
+    task,
     ''
   ];
   let L = [], traces = [], opts = {};
   if(scope === 'trace'){
     const tr = STATE.traces[key];
     if(!tr) return null;
-    L = head('Запрос traceId ' + tr.traceId, 'Один запрос клиента.');
+    L = tr.qualityRun
+      ? head('Прогон оценки качества ' + tr.traceId, 'Выгрузка выполнения арбитра качества.',
+        'Проанализируй итоговую оценку и рубрики, вызовы модели-оценщика, длительность и сбои прогона.')
+      : head('Запрос traceId ' + tr.traceId, 'Один запрос клиента.');
     traces = [tr];
   } else {
     const list = scope === 'session' ? buildSessions() : buildCustomers();

@@ -250,18 +250,22 @@ const LANGFLOW_RUN = /\/api\/v\d+\/(?:[\w.-]+\/)?run\//;
    http response. Same service, same access log, a different payload at both ends. */
 const LANGFLOW_FLOW = /\/api\/v\d+\/flows\//;
 
+function isLangflowApp(app){
+  return app === 'alfagen-langflow' || app === 'alfagen-flow';
+}
+
 /* langflow's access middleware writes a request and its response as two lines:
      [ACCESS] -> Request  POST <path> headers={…} body={…}
      [ACCESS] -> Response POST <path> -> <code> | headers=… | body={…}
    Everything the caller sent and got back is in there, and for the apo endpoint that is
    the only place either one appears in full. */
 function extractAccess(msg, app, raw){
-  if(app === 'alfagen-langflow' && raw && /^\[ACCESS\] (Request|Response)$/.test(msg)){
+  if(isLangflowApp(app) && raw && /^\[ACCESS\] (Request|Response)$/.test(msg)){
     return {phase: msg.slice(9), method: raw.method || 'POST', path: raw.path || raw.url || '',
             code: raw.status_code == null ? null : +raw.status_code,
             body: raw.response_body == null ? raw.body : raw.response_body};
   }
-  if(app !== 'alfagen-langflow' || msg.lastIndexOf('[ACCESS]', 0) !== 0) return null;
+  if(!isLangflowApp(app) || msg.lastIndexOf('[ACCESS]', 0) !== 0) return null;
   const m = /->\s*(Request|Response)\s+([A-Z]+)\s+(\S+)(?:\s*->\s*(\d{3}))?/.exec(msg);
   if(!m) return null;
   return {phase: m[1], method: m[2], path: m[3], code: m[4] ? +m[4] : null,
@@ -275,12 +279,12 @@ const escText = s => String(s == null ? '' : s)
 function extractUser(msg, app, raw){
   // langflow's integration log ("[ACCESS] Request") keeps path and body in fields of
   // their own, not in the message — read them as if they were the older one-line form
-  if(app === 'alfagen-langflow' && raw && raw.body != null && /^\[ACCESS\] Request$/.test(msg) &&
+  if(isLangflowApp(app) && raw && raw.body != null && /^\[ACCESS\] Request$/.test(msg) &&
      LANGFLOW_RUN.test(String(raw.path || ''))){
     msg = '[ACCESS] -> Request ' + (raw.method || 'POST') + ' ' + raw.path + ' body=' + raw.body;
   }
   // langflow access log carries a clean JSON body
-  if(app === 'alfagen-langflow' && LANGFLOW_RUN.test(msg)){
+  if(isLangflowApp(app) && LANGFLOW_RUN.test(msg)){
     const raw = firstJsonAfter(msg, 'body=');
     const o = safeJson(raw);
     if(o && o.input_value){
@@ -317,7 +321,7 @@ function extractUser(msg, app, raw){
   }
   // the apo endpoint is given the conversation, not one string: {customerId, history:[…]}.
   // What was asked is the last thing the customer said in it.
-  if(app === 'alfagen-langflow' && LANGFLOW_FLOW.test(msg)){
+  if(isLangflowApp(app) && LANGFLOW_FLOW.test(msg)){
     const ac = extractAccess(msg, app);
     const o = (ac && ac.phase === 'Request') ? safeJson(ac.body) : null;
     const hist = o && Array.isArray(o.history) ? o.history.filter(h => h && h.text) : null;
@@ -331,7 +335,7 @@ function extractUser(msg, app, raw){
   // Some dumps have no access log at all — then the only full copy of the question is
   // langflow's run summary, "Run outputs: inputs={'input_value': '…'}". That record is
   // written when the flow finishes, so the event is anchored to the start of the trace.
-  if(app === 'alfagen-langflow' && msg.lastIndexOf('Run outputs:', 0) === 0){
+  if(isLangflowApp(app) && msg.lastIndexOf('Run outputs:', 0) === 0){
     const i = msg.indexOf("'input_value'");
     if(i >= 0){
       let j = i + "'input_value'".length;
@@ -549,6 +553,41 @@ function extractRestLlm(msg){
   return out;
 }
 
+/* Some integration logs split each phase into a summary and a separate body record.
+   Join by the original trace, service, span, and phase. Keep the input records for raw export. */
+function withIntegrationBodies(recs){
+  const key = (r, msg, span) => [r.origTrace || r.traceId, r.app, span, msg].join('|');
+  const bodies = new Map(), bodyRecords = new Map();
+  recs.forEach(r => {
+    if(!isLangflowApp(r.app) || !r.raw || !r.msg.endsWith(' body')) return;
+    const m = /^(\[[^\]]+\] (Request|Response)) body$/.exec(r.msg);
+    const span = r.raw.span_id || r.raw.spanId;
+    if(!m || !span) return;
+    const body = m[2] === 'Request' ? r.raw.body : r.raw.response_body;
+    if(body == null) return;
+    const part = {key: key(r, m[1], span), message: m[1], body: body};
+    bodies.set(part.key, part);
+    bodyRecords.set(r, part);
+  });
+  if(!bodies.size) return recs;
+
+  const matched = new Set();
+  const joined = recs.map(r => {
+    if(!isLangflowApp(r.app) || !r.raw || bodyRecords.has(r)) return r;
+    const part = bodies.get(key(r, r.msg, r.raw.span_id || r.raw.spanId));
+    if(!part) return r;
+    matched.add(part.key);
+    return Object.assign({}, r, {integrationBody: part.body});
+  });
+  // Keep an unpaired body at its own timestamp if the summary was outside the export.
+  return joined.flatMap(r => {
+    const part = bodyRecords.get(r);
+    if(!part) return [r];
+    if(matched.has(part.key) || bodies.get(part.key) !== part) return [];
+    return [Object.assign({}, r, {msg: part.message})];
+  });
+}
+
 /* Integration logs keep timing and payloads in fields rather than in message text. */
 function integrationTiming(raw){
   const time = v => { const t = v ? Date.parse(v) : NaN; return isNaN(t) ? null : t; };
@@ -558,17 +597,19 @@ function integrationTiming(raw){
     (start != null && end != null ? end - start : null)};
 }
 
-function extractApiLlm(msg, raw){
+function extractApiLlm(msg, raw, integrationBody){
   if(msg !== '[AlfaGen API] Response' || !raw) return null;
-  const body = safeJson(raw.response_body);
-  if(!body || typeof body !== 'object' ||
-     (!Object.prototype.hasOwnProperty.call(body, 'content') && !Array.isArray(body.tool_calls))) return null;
+  const body = safeJson(integrationBody) || safeJson(raw.response_body);
+  if(!body || typeof body !== 'object') return null;
+  const preview = !Object.prototype.hasOwnProperty.call(body, 'content') && typeof body.content_preview === 'string';
+  if(!preview && !Object.prototype.hasOwnProperty.call(body, 'content') && !Array.isArray(body.tool_calls)) return null;
   const out = {messageId: raw.message_id || raw.messageId, model: raw.model,
-               content: typeof body.content === 'string' ? body.content : '',
-               toolCalls: [], usage: {}, finish: body.finish_reason || null};
+               content: preview ? body.content_preview : typeof body.content === 'string' ? body.content : '',
+               preview: preview, toolCalls: [], usage: {}, finish: body.finish_reason || null};
   (Array.isArray(body.tool_calls) ? body.tool_calls : []).forEach(c => {
     if(c && c.function && c.function.name) out.toolCalls.push({name: c.function.name,
       args: typeof c.function.arguments === 'string' ? c.function.arguments : JSON.stringify(c.function.arguments || {})});
+    else if(preview && c && c.name) out.toolCalls.push({name: c.name, args: null});
   });
   ['prompt_tokens', 'completion_tokens', 'total_tokens'].forEach(k => {
     if(raw[k] != null && isFinite(+raw[k])) out.usage[k] = +raw[k];
@@ -577,7 +618,7 @@ function extractApiLlm(msg, raw){
 }
 
 function extractAlfiEvent(raw){
-  if(!raw || raw.app_id !== 'alfagen-langflow' || raw['extra.delivery_status'] !== 'sent') return null;
+  if(!raw || !isLangflowApp(raw.app_id) || raw['extra.delivery_status'] !== 'sent') return null;
   const envelope = safeJson(raw['extra.alfi_payload_json']);
   return envelope && envelope.data && typeof envelope.data.event_type === 'string' ? envelope : null;
 }
@@ -748,6 +789,13 @@ function extractComodNotice(msg){
    own logs are not in the dump; what the tool returned is not logged here. */
 function extractGatewayCall(msg){
   if(msg.lastIndexOf('mcp request:', 0) !== 0) return null;
+  const body = firstJsonAfter(msg, 'mcp request:');
+  const rpc = safeJson(body);
+  if(rpc && rpc.method){
+    const p = rpc.params;
+    return {method: rpc.method, tool: p?.name || null, client: null, body,
+      args: p?.arguments != null ? JSON.stringify(p.arguments) : null};
+  }
   const kv = /method=([\w\/]+),.*?toolName=([\w.\-]+|null),.*?clientId=([\w.\-]+)/.exec(msg);
   if(kv) return {method: kv[1], tool: kv[2] === 'null' ? null : kv[2], client: kv[3]};
   const m = /"method"\s*:\s*"([\w\/]+)"/.exec(msg);
@@ -793,19 +841,22 @@ function argPreview(json){
      [MCP -> {http}] | Response | <tool> | body={…}
    The component logs its own Request line for the same call with the bare arguments in
    `body`; only the transport one states the method, which is how the two are told apart. */
-function extractMcpHttp(msg, raw){
+function extractMcpHttp(msg, raw, integrationBody){
   if(raw && /^\[MCP\] (Request|Response)$/.test(msg)){
-    const phase = msg.slice(6), body = phase === 'Request' ? raw.body : raw.response_body;
-    const o = safeJson(body), method = o && o.method;
-    const name = raw.operation || (o && o.params && o.params.name);
+    const phase = msg.slice(6);
+    const summary = safeJson(phase === 'Request' ? raw.body : raw.response_body);
+    const o = safeJson(integrationBody) || summary;
+    const name = raw.operation || (o && ((o.params && o.params.name) || o.tool));
     if(!name) return null;
     if(name.indexOf('/') >= 0) return {phase: phase, method: name, protocol: true};
-    if(phase === 'Request' && method !== 'tools/call') return null;
+    if(phase === 'Request' && (!o || o.method !== 'tools/call')) return null;
+    const args = phase !== 'Request' ? null : o.params ? JSON.stringify(o.params.arguments || {}) : o.arguments_preview || null;
     const timing = integrationTiming(raw);
     return {phase: phase, name: name, structured: true, callKey: raw.span_id || raw.spanId || null,
-            args: phase === 'Request' ? JSON.stringify((o.params || {}).arguments || {}) : null,
-            result: phase === 'Response' ? body : null,
-            isError: +raw.status_code >= 400 || !!(o && o.isError),
+            args: args, result: phase === 'Response' ? (integrationBody ?? raw.response_body) : null,
+            argsPreview: phase === 'Request' && !o.params,
+            resultPreview: phase === 'Response' && integrationBody == null && !!(summary && summary.content_preview != null),
+            isError: +raw.status_code >= 400 || !!(summary && summary.isError) || !!(o && o.isError),
             viaGateway: /\/gateway\/mcp/i.test(String(raw.url || raw.path || '')),
             startTs: timing.start, ms: timing.ms};
   }
@@ -816,16 +867,28 @@ function extractMcpHttp(msg, raw){
   // tools/list and the other protocol methods are not tool calls
   if(name.indexOf('/') >= 0) return {phase: phase, method: name, protocol: true};
   const body = firstJsonAfter(msg, '| body=');
+  const rpc = safeJson(body);
   if(phase === 'Request'){
-    const o = safeJson(body);
-    if(!o || !o.method) return null;             // the component's copy, without the call
-    const args = o.params && o.params.arguments;
-    return {phase: phase, name: name, args: args ? JSON.stringify(args) : '{}',
+    if(rpc?.method !== 'tools/call') return null;
+    const args = rpc.params?.arguments;
+    return {phase: phase, name: name, rpcId: rpc.id, args: args == null ? null : JSON.stringify(args),
             callKey: raw && (raw.span_id || raw.spanId) || null};
   }
-  return {phase: phase, name: name, result: body,
+  return {phase: phase, name: name, rpcId: rpc?.id, result: body,
           callKey: raw && (raw.span_id || raw.spanId) || null,
           isError: /"isError"\s*:\s*true/.test(String(body || ''))};
+}
+
+// An out-of-order response identifies its request by span or JSON-RPC id.
+// Without either, only a single compatible request can be paired.
+function matchMcpRequest(requests, response){
+  const compatible = requests.filter(p =>
+    !(p.rpcId != null && response.rpcId != null && p.rpcId !== response.rpcId) &&
+    !(p.callKey && response.callKey && p.callKey !== response.callKey));
+  const exact = compatible.filter(p => (p.rpcId != null && p.rpcId === response.rpcId) ||
+    (p.callKey && p.callKey === response.callKey));
+  const matches = exact.length ? exact : compatible;
+  return matches.length === 1 ? matches[0] : null;
 }
 
 /* langflow: "[TOOL] | Request|Response | name | headers={...} | body=..." */
@@ -860,7 +923,7 @@ function extractRag(msg, raw){
     if(!o) return null;
     return request ? {kind: 'request', structured: true, systemId: o.system_id, query: o.query,
                       filters: JSON.stringify(o.filters || {})} :
-                    {kind: 'response', structured: true, chunks: o.items_count};
+                    {kind: 'response', structured: true, chunks: Array.isArray(o) ? o.length : o.items_count};
   }
   if(msg.indexOf('[RAG') < 0 && msg.indexOf('чанк') < 0 && msg.indexOf('/chunks') < 0) return null;
   const out = {};
@@ -999,7 +1062,7 @@ function extractFinalAnswer(msg, app, raw){
    is taken as a JSON string literal rather than parsed out of the whole body. This is
    what langflow handed back, not proof the client received it. */
 function extractLangflowRunAnswer(msg, app, raw){
-  if(app !== 'alfagen-langflow') return null;
+  if(!isLangflowApp(app)) return null;
   let body = null;
   if(msg.lastIndexOf('[ACCESS] -> Response', 0) === 0 && LANGFLOW_RUN.test(msg)) body = msg;
   else if(/^\[ACCESS\] Response$/.test(msg) && raw && raw.response_body != null) body = String(raw.response_body);
@@ -1139,16 +1202,69 @@ function extractDelivery(msg){
    reported in its own section instead of being spliced into the chronicle. */
 const QUALITY_APP = /quality-(collector|arbiter|pipeline-worker)/;
 
-function extractQuality(recs){
+function isJudgeRequest(r){
+  return r.app === 'aiagentscn-susuwatari-pod' &&
+    (/^Запрос chat\/completions от aiagentscn-quality-arbiter(?:\s|$)/.test(r.msg) ||
+     /^Входящий запрос chat-completions:.*\bagent_id=aiagentscn-quality-arbiter(?=,|\s|$)/.test(r.msg));
+}
+
+/* Take dialogue only from named sections of the judge's input. A truncated
+   protobuf string can still contain pairs bounded by the next role or section. */
+function extractJudgeDialogue(recs){
+  const history = new Map(), current = new Map();
+  const keep = (list, question, answer) => {
+    if(question && answer) list.set(JSON.stringify([question, answer]), {question, answer});
+  };
+  recs.forEach(r => {
+    if(r.app !== 'alfagen-transformation-service' || !r.msg.startsWith('Sending chat request model:')) return;
+    const input = /^Sending chat request model: "[^"\r\n]*"\s+messages\s*\{\s*role\s*\{\s*value:\s*"user"\s*\}\s*content\s*\{\s*value:\s*"((?:[^"\\]|\\[\s\S])*)(")?/.exec(r.msg);
+    if(!input) return;
+    let text;
+    try { text = protoUnescape(input[1]); } catch(e){ return; }
+    if(!/^### Задание для оценки:[ \t]*\r?$/m.test(text)) return;
+    const sectionHeading = /^### (Задание для оценки|Предыдущая история|Текущий запрос|Ответ для оценки|Критерий оценки|Калибровочные примеры|Итог|Шкала оценивания по критерию):[ \t]*(?:\r?\n|$)/gm;
+    const sections = Array.from(text.matchAll(sectionHeading));
+    const section = i => text.slice(sections[i].index + sections[i][0].length, sections[i + 1]?.index).trim();
+    const past = sections.findIndex(m => m[1] === 'Предыдущая история');
+    if(past >= 0){
+      const block = section(past);
+      const roles = Array.from(block.matchAll(/^(user|assistant):[ \t]*/gm));
+      for(let i = 0; i + 1 < roles.length; i++){
+        const [ask, reply, next] = roles.slice(i, i + 3);
+        if(ask[1] !== 'user' || reply[1] !== 'assistant' || !(next || sections[past + 1] || input[2])) continue;
+        keep(history, block.slice(ask.index + ask[0].length, reply.index).trim(),
+          block.slice(reply.index + reply[0].length, next?.index).trim());
+      }
+    }
+    const question = sections.findIndex(m => m[1] === 'Текущий запрос');
+    if(question >= 0 && sections[question + 1]?.[1] === 'Ответ для оценки' && (sections[question + 2] || input[2])){
+      keep(current, section(question), section(question + 1));
+    }
+  });
+  return history.size || current.size ? {history: Array.from(history.values()), current: Array.from(current.values())} : null;
+}
+
+function extractQuality(recs, qualityRun){
   const rows = recs.filter(r => QUALITY_APP.test(r.app) ||
                                 (r.raw && r.raw['attributes.langfuse_trace_id'] != null));
-  if(!rows.length) return null;
+  if(!rows.length && !qualityRun) return null;
   const at = (r, k) => {
     const v = r.raw ? r.raw['attributes.' + k] : null;
     return (v == null || v === '' || v === 'null') ? null : String(v);
   };
-  const q = {records: rows.length, from: rows[0].t, to: rows[rows.length - 1].t, steps: []};
+  const q = {records: rows.length, from: rows[0]?.t, to: rows[rows.length - 1]?.t, steps: []};
   const keep = (k, v) => { if(v != null) q[k] = v; };
+  const evaluated = new Set(), targetsByItem = new Map(), results = new Map();
+  const itemOf = r => at(r, 'arbiter_item_id') || at(r, 'pipeline_item_id');
+  rows.forEach(r => {
+    const target = at(r, 'langfuse_trace_id');
+    if(!target) return;
+    evaluated.add(target);
+    const item = itemOf(r);
+    if(!item) return;
+    if(!targetsByItem.has(item)) targetsByItem.set(item, new Set());
+    targetsByItem.get(item).add(target);
+  });
   rows.forEach(r => {
     keep('strategy', at(r, 'evaluation_strategy'));
     keep('kind', at(r, 'evaluation_kind'));
@@ -1157,8 +1273,29 @@ function extractQuality(recs){
     keep('itemId', at(r, 'pipeline_item_id'));
     keep('arbiterItemId', at(r, 'arbiter_item_id'));
     keep('exampleId', at(r, 'our_example_id'));
-    keep('rawScore', at(r, 'raw_score'));
-    keep('score', at(r, 'score'));
+    const metric = at(r, 'metric_name'), score = at(r, 'score'), rawScore = at(r, 'raw_score');
+    if(!metric){
+      keep('rawScore', rawScore);
+      keep('score', score);
+    }
+    const summary = r.msg === 'Завершена оценка ответа навыка';
+    if(summary || (metric && (score != null || rawScore != null))){
+      const item = itemOf(r), targets = targetsByItem.get(item);
+      const target = at(r, 'langfuse_trace_id') || (targets && targets.size === 1 ? targets.values().next().value : null);
+      const key = JSON.stringify([item, target]);
+      if(!results.has(key)) results.set(key, {itemId: item, evaluatedTraceId: target, metrics: []});
+      const result = results.get(key);
+      if(summary){
+        result.aggregateScore = at(r, 'aggregate_score');
+        result.status = at(r, 'processing_status');
+        result.seconds = at(r, 'duration_seconds');
+        result.metricsCount = at(r, 'metrics_count');
+        result.successfulMetrics = at(r, 'successful_metrics');
+        result.errorsCount = at(r, 'errors_count');
+      }
+      if(metric && (score != null || rawScore != null))
+        result.metrics.push({name: metric, score: score, rawScore: rawScore, seconds: at(r, 'duration_seconds')});
+    }
     // what the pipeline did with the verdict: hand the example to manual labelling, or
     // publish it as a few-shot example on its own
     if(at(r, 'dependency') === 'label-studio'){
@@ -1176,6 +1313,12 @@ function extractQuality(recs){
       q.steps.push({ts: r.ts, t: r.t, app: r.app, text: r.msg, type: at(r, 'record_type')});
     }
   });
+  if(results.size) q.results = Array.from(results.values());
+  if(evaluated.size && (qualityRun || results.size)) q.evaluatedTraceIds = Array.from(evaluated);
+  if(qualityRun){
+    const dialogue = extractJudgeDialogue(recs);
+    if(dialogue) q.dialogue = dialogue;
+  }
   return q;
 }
 
@@ -1225,7 +1368,15 @@ function buildTraces(fileEntries){
     });
   });
   all.sort((a, b) => a.ts - b.ts);
-  linkTraces(all);
+  const judgeRuns = new Set(all.filter(r => r.traceId !== NO_TRACE && isJudgeRequest(r)).map(r => r.traceId));
+  if(judgeRuns.size){
+    all.forEach(r => {
+      const run = r.raw.trace_id;
+      if(r.app === 'aiagentscn-quality-arbiter' && judgeRuns.has(run)) r.traceId = run;
+    });
+  }
+  // Evaluation execution keeps its own trace even when the assessed dialogue is loaded.
+  linkTraces(judgeRuns.size ? all.filter(r => !judgeRuns.has(r.traceId)) : all);
 
   const groups = new Map();
   all.forEach(r => {
@@ -1234,7 +1385,7 @@ function buildTraces(fileEntries){
   });
 
   const traces = [];
-  groups.forEach((recs, traceId) => traces.push(buildOne(traceId, recs)));
+  groups.forEach((recs, traceId) => traces.push(buildOne(traceId, recs, judgeRuns.has(traceId))));
   // chronological, so the tab strip reads top-down as a timeline. Records with no
   // traceId are not a conversation at all, so they sit at the bottom whatever their
   // timestamps say.
@@ -1422,12 +1573,12 @@ function extractSizes(rcs){
   rcs.forEach(r => {
     const m = r.msg || '';
     const raw = r.raw || {};
-    if(r.app === 'alfagen-langflow' && m === '[MCP] ProtocolDiagnostic'){
+    if(isLangflowApp(r.app) && m === '[MCP] ProtocolDiagnostic'){
       const prefix = String(raw.body_prefix || '');
       const bytes = +raw['response_headers.content-length'];
       if(/"result"\s*:\s*\{\s*"content"/.test(prefix) && bytes > 0)
         mcp.push({bytes: bytes, ts: r.ts, key: sizeKey(prefix), callKey: raw.span_id || raw.spanId || null});
-    } else if(r.app === 'alfagen-langflow' && m === '[MCP] Response'){
+    } else if(isLangflowApp(r.app) && m === '[MCP] Response'){
       if(raw.operation && raw.operation.indexOf('/') < 0)
         resp.push({ts: r.ts, name: raw.operation, key: sizeKey(String(raw.response_body || '')),
                    callKey: raw.span_id || raw.spanId || null});
@@ -1576,7 +1727,7 @@ function summarize(evs, rcs, ctx){
   const maxEv = tokEvs.reduce((m, e) => (!m || tokensOf(e) > tokensOf(m)) ? e : m, null);
 
   const findings = [];
-  if(!ctx.userQ) findings.push({level: 'note', text: ctx.inbound
+  if(!ctx.qualityRun && !ctx.userQ) findings.push({level: 'note', text: ctx.inbound
     ? 'Текста сообщения клиента в логах нет: comod-adapter записывает только разделы запроса (' +
       escText(ctx.inbound.sections || '—') + '), а не сам текст' +
       (ctx.agentHidden ? ', логов агента (langflow) с этим traceId в выгрузке тоже нет.' : '.')
@@ -1603,19 +1754,19 @@ function summarize(evs, rcs, ctx){
       findings.push({level: 'ok', text: 'Оркестратор направил запрос в <code>' + named[0] + '</code>.'});
     }
   }
-  if(!mcpCalls.length){
+  if(!mcpCalls.length && !ctx.qualityRun){
     const rej = rejects.length ? rejects[rejects.length - 1] : null;
     findings.push({level: 'warn', text: rej
       ? (rej.broke ? 'Инструменты не вызывались — запуск оборвался ошибкой раньше.'
                    : 'Инструменты не вызывались — до них дело не дошло, запрос отклонён на входе.')
       : ctx.agentHidden
-        ? (ctx.gatewaySeen ? 'По логу mcp-gateway агент инструменты не вызывал — только получил их список.'
+        ? (ctx.gatewaySeen ? 'В логах MCP-шлюза есть протокольные сообщения. Вызов инструмента в них не найден.'
                            : 'Логов агента (langflow) с этим traceId нет — вызывал ли он инструменты, по этим логам не видно.')
-        : 'Ни одного результативного вызова MCP-инструмента. Агент не дошёл до данных — смотрите маршрутизацию, а не адаптер.'});
-  } else {
+        : 'В выбранных логах нет подтверждённого вызова MCP-инструмента.'});
+  } else if(mcpCalls.length){
     const viaGw = mcpCalls.length && mcpCalls.every(e => e.viaGateway);
     findings.push({level: 'ok', text: 'Вызовов MCP-инструментов: <b>' + mcpCalls.length + '</b> (' + calledMcp.map(n => '<code>' + n + '</code>').join(', ') + ')' +
-      (viaGw ? ' — по логу mcp-gateway: логов самого агента нет, поэтому аргументы и ответы инструментов не видны.' : '.')});
+      (viaGw ? ' — по записям MCP-шлюза.' : '.')});
   }
   if(plan){
     const planned = (plan.steps || []).reduce((a, s) => a.concat(s.tools || []), []);
@@ -1639,7 +1790,7 @@ function summarize(evs, rcs, ctx){
   }
   if(ragHits.length){
     findings.push({level: 'ok', text: 'RAG отработал: получено чанков — <b>' + ragHits.map(e => e.chunks).join(', ') + '</b>.'});
-  } else {
+  } else if(!ctx.qualityRun){
     findings.push({level: 'note', text: ctx.agentHidden
       ? 'Ходил ли агент в RAG, не видно: логов langflow с этим traceId нет.' : 'В RAG агент не ходил.'});
   }
@@ -1660,7 +1811,8 @@ function summarize(evs, rcs, ctx){
   else if(finalAnswer) findings.push({level: 'note', text: ctx.answerPublished
     ? 'Ответ опубликован в Kafka; подтверждения доставки в канал в этих логах нет.'
     : 'Подтверждения доставки в bot-conversation-api нет.'});
-  else if(ctx.inbound && !rejects.length) findings.push({level: 'warn', text: 'Ответа агента в этих логах нет.'});
+  else if(ctx.inbound && !rejects.length && !evs.some(e => e.kind === 'cancel'))
+    findings.push({level: 'warn', text: 'Ответа агента в этих логах нет.'});
 
   return {
     findings: findings,
@@ -1686,7 +1838,7 @@ function summarize(evs, rcs, ctx){
   };
 }
 
-function buildOne(traceId, recs){
+function buildOne(traceId, recs, qualityRun){
   const t0 = recs.length ? recs[0].ts : 0;
   const t1 = recs.length ? recs[recs.length - 1].ts : 0;
   const meta = {traceId: traceId, from: recs[0] && recs[0].t, to: recs[recs.length-1] && recs[recs.length-1].t,
@@ -1736,8 +1888,9 @@ function buildOne(traceId, recs){
   // is a pairing by position, so a row's duration is one of the burst's, not provably its.
   const mcpHttpPending = new Map();
   const httpCalls = [];
-  const structuredRag = recs.filter(r => r.app === 'alfagen-langflow' && r.msg === '[ARAG Gateway] Response')
-    .map(r => ({ts: r.ts, chunks: (safeJson(r.raw.response_body) || {}).items_count}));
+  const flowRecords = withIntegrationBodies(recs);
+  const structuredRag = flowRecords.filter(r => isLangflowApp(r.app) && r.msg === '[ARAG Gateway] Response')
+    .map(r => ({ts: r.ts, chunks: extractRag(r.msg, r.raw)?.chunks}));
   const sysCount = new Map();
   let lfAnswer = null;         // what langflow returned — used only when nothing better was logged
   let inbound = null;          // comod-adapter's one-line inbound record (no message text)
@@ -1752,8 +1905,9 @@ function buildOne(traceId, recs){
   const sessCount = [new Map(), new Map()];
   const sessSeen = (rank, v) => { if(v && /^[\w-]{8,}$/.test(v)) sessCount[rank].set(v, (sessCount[rank].get(v) || 0) + 1); };
 
-  recs.forEach(r => {
+  flowRecords.forEach(r => {
     const msg = r.msg, app = r.app;
+    const langflow = isLangflowApp(app);
 
     // --- the new comod-adapter: who wrote, in which dialog — but not what
     const cb = extractComodBrief(msg);
@@ -1820,7 +1974,7 @@ function buildOne(traceId, recs){
 
     // --- user question. The same question is reported by several services (merge
     // those), but a genuinely new question text starts a new segment of the trace.
-    let u = extractUser(msg, app, r.raw);
+    let u = qualityRun ? null : extractUser(msg, app, r.raw);
     // "Run outputs" only stands in for a missing access log. A flow that calls sub-flows
     // logs one such line per sub-flow, each carrying the internal string that sub-flow was
     // handed — once the real question is known, none of those is a question.
@@ -1902,21 +2056,21 @@ function buildOne(traceId, recs){
       else if(!prev.server && k.server) prev.server = k.server;
     });
     let off = extractOfferedTools(msg);
-    if(app === 'alfagen-langflow' && msg === '[AlfaGen API] Request'){
+    if(langflow && msg === '[AlfaGen API] Request'){
       const body = safeJson(r.raw.body);
       if(body && Array.isArray(body.tools)) off = {messageId: r.raw.message_id || r.raw.messageId,
-        tools: body.tools.filter(t => t && t.function && t.function.name).map(t => t.function.name), partial: false};
+        tools: body.tools.map(t => typeof t === 'string' ? t : t && t.function && t.function.name).filter(Boolean), partial: false};
     }
     if(off) offered.push({ts: r.ts, messageId: off.messageId, tools: off.tools, partial: off.partial});
 
     // --- LLM turns. Services log the same turn in several shapes; which of them
     // is present depends on the stack; merge their copies after extraction.
-    const src = app === 'alfagen-langflow' && msg === '[AlfaGen API] Response' ? 'integration' :
+    const src = langflow && msg === '[AlfaGen API] Response' ? 'integration' :
                 app === 'alfagen-java-functions-service' ? 'java' :
                 askLlmPhase(msg) ? 'ask' :
                 msg.indexOf('Rest response from LLM:') >= 0 ? 'rest' : null;
     if(src){
-      const turn = src === 'integration' ? extractApiLlm(msg, r.raw) :
+      const turn = src === 'integration' ? extractApiLlm(msg, r.raw, r.integrationBody) :
                    src === 'ask' ? askLlmTurn(msg, r) :
                    src === 'rest' ? extractRestLlm(msg) : extractLlmTurn(msg);
       if(turn){
@@ -1966,6 +2120,10 @@ function buildOne(traceId, recs){
         if(src === 'ask' && ev.empty){
           ev.title = 'Решение вызвать инструмент'; ev.tag = 'call'; ev.depth = 1;
           ev.meta = 'ответ без текста — далее идут вызовы инструментов';
+        }
+        if(turn.preview){
+          ev.preview = true;
+          ev.meta = [ev.meta, 'краткая запись ответа LLM'].filter(Boolean).join(' · ');
         }
         events.push(ev);
       }
@@ -2042,15 +2200,17 @@ function buildOne(traceId, recs){
     }
 
     // --- MCP through the java gateway, as langflow's transport logged it
-    const mh = app === 'alfagen-langflow' ? extractMcpHttp(msg, r.raw) : extractMcpHttp(msg);
+    const mh = langflow ? extractMcpHttp(msg, r.raw, r.integrationBody) : extractMcpHttp(msg);
     if(mh && !mh.protocol && mh.name){
       if(mh.phase === 'Request'){
         if(!mcpHttpPending.has(mh.name)) mcpHttpPending.set(mh.name, []);
-        mcpHttpPending.get(mh.name).push({ts: r.ts, args: mh.args, callKey: mh.callKey, structured: mh.structured});
+        mcpHttpPending.get(mh.name).push({ts: r.ts, args: mh.args, argsPreview: mh.argsPreview,
+          callKey: mh.callKey, rpcId: mh.rpcId, trace: r.origTrace || r.traceId, structured: mh.structured, app: app});
       } else {
         const q = mcpHttpPending.get(mh.name);
-        const qi = q && mh.structured && mh.callKey ? q.findIndex(x => x.callKey === mh.callKey) : 0;
-        const req = q && q.length && qi >= 0 ? q.splice(qi, 1)[0] : null;
+        const req = q && matchMcpRequest(q.filter(p => p.app === app && p.trace === (r.origTrace || r.traceId) &&
+          Boolean(p.structured) === Boolean(mh.structured)), mh);
+        if(req) q.splice(q.indexOf(req), 1);
         const ms = mh.ms != null ? mh.ms : req ? (r.ts - req.ts) : null;
         httpCalls.push({ts: r.ts, kind: 'mcpwrap', phase: 'in', depth: 2, chip: 'MCP',
                         chipClass: mh.isError ? 'c-err' : 'c-mcp',
@@ -2062,13 +2222,15 @@ function buildOne(traceId, recs){
                         error: mh.isError ? mh.result : null,
                         meta: [ms != null ? Math.round(ms) + ' мс' : null,
                                req ? argPreview(req.args) : null,
+                               req && req.argsPreview ? 'аргументы из краткой записи' : null,
+                               mh.resultPreview ? 'ответ из краткой записи' : null,
                                mh.structured && !mh.viaGateway ? 'интеграционный лог Langflow' : 'через MCP-шлюз',
                                mh.isError ? 'инструмент вернул ошибку' : null].filter(Boolean).join(' · ')});
       }
     }
 
     // --- RAG
-    let rg = app === 'alfagen-langflow' ? extractRag(msg, r.raw) : extractRag(msg);
+    let rg = langflow ? extractRag(msg, r.raw) : extractRag(msg);
     if(rg && !rg.structured && rg.kind === 'response' && structuredRag.some(x =>
       x.chunks === rg.chunks && Math.abs(x.ts - r.ts) < 2000)) rg = null;
     if(rg){
@@ -2183,8 +2345,9 @@ function buildOne(traceId, recs){
   mcpHttpPending.forEach((pending, name) => pending.forEach(req => {
     if(!req.structured) return;
     httpCalls.push({ts: req.ts, startTs: req.ts, kind: 'mcpwrap', phase: 'in', depth: 2,
-      chip: 'MCP', chipClass: 'c-mcp', title: 'Инструмент ', name: name, app: 'alfagen-langflow',
-      structured: true, callKey: req.callKey, params: req.args, meta: 'ответ в выгрузке не найден'});
+      chip: 'MCP', chipClass: 'c-mcp', title: 'Инструмент ', name: name, app: req.app,
+      structured: true, callKey: req.callKey, params: req.args,
+      meta: (req.argsPreview ? 'аргументы из краткой записи · ' : '') + 'ответ в выгрузке не найден'});
   }));
   const wrapperSeen = events.filter(e => e.kind === 'subagent' || e.kind === 'mcpwrap');
   const replacedWrappers = new Set();
@@ -2212,7 +2375,7 @@ function buildOne(traceId, recs){
   // The new stack routes through the orchestrator to a flow whose records may sit under
   // another traceId or not be exported at all. What stays in the trace is the gateway
   // every tool call goes through: name and client, not arguments or results.
-  const hasLangflow = recs.some(r => r.app === 'alfagen-langflow');
+  const hasLangflow = recs.some(r => isLangflowApp(r.app));
   meta.agentHidden = !hasLangflow && !!(inbound || events.some(e => e.kind === 'route'));
   // with the question known from langflow, the adapter's text-less copy adds nothing
   if(userQ){ const i = events.findIndex(e => e.kind === 'user' && e.noText); if(i >= 0) events.splice(i, 1); }
@@ -2221,15 +2384,16 @@ function buildOne(traceId, recs){
     if(!meta.channelSession && inbound.session) meta.channelSession = inbound.session;
   }
   const lfTools = events.some(e => (e.kind === 'mcp' || e.kind === 'mcpwrap' || e.kind === 'subagent') &&
-                                   e.app === 'alfagen-langflow');
+                                   isLangflowApp(e.app));
   if(gwCalls.length && !lfTools){
     meta.gatewayOnly = true;
     gwCalls.forEach(g => {
       if(g.method === 'tools/call' && g.tool){
         events.push({ts: g.ts, kind: 'mcpwrap', phase: 'in', depth: 2, chip: 'MCP', chipClass: 'c-mcp',
                      title: 'Инструмент ', name: g.tool, app: 'mcp-gateway', viaGateway: true,
+                     params: g.args,
                      meta: ['по логу mcp-gateway', g.client ? 'клиент ' + g.client : null,
-                            'аргументы и ответ здесь не записаны'].filter(Boolean).join(' · ')});
+                            g.args != null ? 'ответ в этой записи отсутствует' : 'аргументы и ответ в этой записи отсутствуют'].filter(Boolean).join(' · ')});
       } else if(meta.agentHidden){
         events.push({ts: g.ts, kind: 'sys', depth: 2, chip: 'MCP', chipClass: 'c-sys', name: g.method,
                      title: 'Протокол ', app: 'mcp-gateway', minor: true});
@@ -2304,7 +2468,7 @@ function buildOne(traceId, recs){
     const jf = /^\[ALFI\] Job finished \| job_id=([\w-]+) \| flow_id=([\w-]+) \| status=(\w+)(?: \| duration_ms=(\d+))?/.exec(r.msg);
     if(jf){
       const j = jobOf(jf[1]);
-      j.ts = r.ts; j.flow = jf[2]; j.status = jf[3]; j.ms = jf[4] ? +jf[4] : null;
+      j.ts = r.ts; j.app = r.app; j.flow = jf[2]; j.status = jf[3]; j.ms = jf[4] ? +jf[4] : null;
       return;
     }
     const je = /^Error during Alfi flow run for job_id ([\w-]+):\s*([\s\S]+)$/.exec(r.msg);
@@ -2328,9 +2492,16 @@ function buildOne(traceId, recs){
   flushRoute();
   // a run that died with nobody to hand the message on to still owes an explanation
   alfiJobs.forEach(j => {
+    if(j.status === 'cancelled' && j.ts != null){
+      events.push({ts: j.ts, kind: 'cancel', depth: 0, chip: 'Отмена', chipClass: 'c-err',
+                   title: 'Выполнение флоу отменено', app: j.app, ms: j.ms,
+                   startTs: j.ms == null ? null : j.ts - j.ms,
+                   meta: 'flow ' + j.flow, finding: 'Выполнение флоу отменено.', findingLevel: 'warn'});
+      return;
+    }
     if(j.status !== 'failed' || j.shown || j.ts == null) return;
     events.push({ts: j.ts, kind: 'route', depth: 0, chip: 'Флоу', chipClass: 'c-err',
-                 title: 'Флоу завершился ошибкой', app: 'alfagen-langflow',
+                 title: 'Флоу завершился ошибкой', app: j.app,
                  meta: [j.flow ? 'flow ' + j.flow : null,
                         j.ms != null ? Math.round(j.ms) + ' мс' : null].filter(Boolean).join(' · '),
                  error: j.error});
@@ -2529,7 +2700,8 @@ function buildOne(traceId, recs){
   // carries tool calls and tokens, langflow's [ASK LLM] carries the least. Copies are
   // only ever dropped in favour of a *different*, better source — two turns logged
   // twice by the same service are two real turns.
-  const SRC_RANK = {integration: -1, java: 0, rest: 1, ask: 2};
+  const SRC_RANK = {integration: 0, java: 1, rest: 2, preview: 3, ask: 4};
+  const rank = e => SRC_RANK[e.preview ? 'preview' : e.src];
   const llmTurns = events.filter(e => e.kind === 'llm');
   // masking can still make two copies of one turn read differently past the first few
   // hundred characters; an identical prompt/completion/total token triple settles it
@@ -2539,10 +2711,14 @@ function buildOne(traceId, recs){
            x.prompt_tokens === y.prompt_tokens && x.completion_tokens === y.completion_tokens;
   };
   const twinOf = (o, e) => {
-    if(o === e || SRC_RANK[o.src] >= SRC_RANK[e.src] || Math.abs(o.ts - e.ts) >= 60000) return false;
+    if(o.src === e.src || Math.abs(o.ts - e.ts) >= 60000) return false;
+    const idsKnown = o.messageId && e.messageId && !/\*/.test(o.messageId + e.messageId);
+    const sameId = idsKnown && String(o.messageId).toLowerCase() === String(e.messageId).toLowerCase();
+    // An interrupted call can leave an empty Java response after the provider logged its result.
+    if(sameId && e.src === 'java' && e.empty && !e.calls && !tokensOf(e) && o.src === 'rest' && !o.empty) return true;
+    if(rank(o) >= rank(e)) return false;
     if(o.src === 'integration' || e.src === 'integration'){
-      if(o.messageId && e.messageId && !/\*/.test(o.messageId + e.messageId))
-        return String(o.messageId).toLowerCase() === String(e.messageId).toLowerCase();
+      if(idsKnown) return sameId;
       return (!!o.contentKey && o.contentKey === e.contentKey) || sameUsage(o, e);
     }
     return o.contentKey === e.contentKey || sameUsage(o, e);
@@ -2652,7 +2828,7 @@ function buildOne(traceId, recs){
   // The raw question is the last message in every prompt, so it is the first thing
   // Kibana's ~5 KB cut removes. What survives is the rephrasing turn — show that, said
   // plainly, instead of claiming the request is missing from the dump.
-  if(!userQ && reformQ){
+  if(!qualityRun && !userQ && reformQ){
     userQ = {text: reformQ, ts: t0, reformulated: true};
     userQs.push(userQ);
     clean.push({ts: t0, kind: 'user', depth: 0, chip: 'Запрос', chipClass: 'c-user',
@@ -2664,10 +2840,10 @@ function buildOne(traceId, recs){
   // No hand-off record in the dump — but the answer the user saw is an assembly, and
   // the last model turn that produced one is it. Only a fallback: a real hand-off
   // record always wins, because it proves the text left the service.
-  if(!finalAnswer){
+  if(!qualityRun && !finalAnswer){
     for(let i = clean.length - 1; i >= 0; i--){
       const e = clean[i];
-      if(e.kind !== 'llm' || !e.content || !/"type"\s*:\s*"assembly"/.test(e.content)) continue;
+      if(e.kind !== 'llm' || e.preview || !e.content || !/"type"\s*:\s*"assembly"/.test(e.content)) continue;
       const text = humanizeAnswer(e.content.trim()).trim();
       if(!text) break;
       finalAnswer = text;
@@ -2689,9 +2865,11 @@ function buildOne(traceId, recs){
   // the real conversation ends at the last meaningful event; stray stream-close
   // warnings minutes later must not stretch the scale
   const STORY = {user: 1, llm: 1, subagent: 1, mcp: 1, mcpwrap: 1, rag: 1, answer: 1, core: 1,
-                 route: 1, reject: 1};
+                 route: 1, reject: 1, cancel: 1};
   const storyEvents = clean.filter(e => STORY[e.kind]);
-  const tEnd = storyEvents.length ? storyEvents[storyEvents.length - 1].ts : t1;
+  const quality = extractQuality(recs, qualityRun);
+  const tEnd = Math.max(storyEvents.length ? storyEvents[storyEvents.length - 1].ts : t1,
+                        qualityRun && quality.to ? +quality.to : t0);
   meta.durationMs = Math.max(tEnd - t0, 1);
   meta.spanMs = t1 - t0;
   clean.forEach(e => { e.rel = (e.ts - t0) / 1000; });
@@ -2856,7 +3034,8 @@ function buildOne(traceId, recs){
   const agg = summarize(clean, recs, {userQ: userQ, plan: plan, finalAnswer: finalAnswer,
     inbound: meta.inbound, agentHidden: meta.agentHidden, gatewaySeen: gwCalls.length > 0,
     delivered: delivered, allAvailable: allAvailable, errs: errs, userCode: userCode,
-    answerVia: meta.answerVia, answerPublished: meta.answerPublished, seconds: meta.durationMs / 1000});
+    answerVia: meta.answerVia, answerPublished: meta.answerPublished, seconds: meta.durationMs / 1000,
+    qualityRun: qualityRun});
 
   const segments = userQs.map((q, i) => {
     const segEvents = clean.filter(e => segOf(e.ts) === i);
@@ -2893,7 +3072,7 @@ function buildOne(traceId, recs){
 
   return {
     traceId: traceId, meta: meta, records: recs, events: clean,
-    quality: extractQuality(recs),
+    quality: quality, ...(qualityRun ? {qualityRun: true} : {}),
     userQ: userQ, userQs: userQs, plan: plan, finalAnswer: finalAnswer, answerParts: answerEvParts, delivered: delivered,
     availableTools: allAvailable, calledMcp: calledMcp, calledSubs: calledSubs,
     plannedSubs: plannedNames,

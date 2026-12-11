@@ -111,7 +111,8 @@ function ctStatus(c){
   return '<span class="ctst ' + (bad ? 'bad' : 'ok') + '">' + esc(s) + '</span>';
 }
 function ctPanel(label, p, side){
-  if(!p) return '<div class="ctpanel"><h4>' + label + '</h4><div class="ctnote">ответ в выгрузке не найден</div></div>';
+  if(!p) return '<div class="ctpanel"><h4>' + label + '</h4><div class="ctnote">' +
+    (side === 'req' ? 'запрос' : 'ответ') + ' в выгрузке не найден</div></div>';
   const hdr = ctHeaders(p.headers, p.hfmt);
   const f = ctFormat(p.body, p.fmt);
   const len = p.body != null ? String(p.body).length : 0;
@@ -164,19 +165,28 @@ function contractsSection(tr){
 }
 
 function wireContracts(tr, segOf){
-  CT.tr = tr; CT.list = null; CT.segOf = segOf; CT.seg = 'all';
-  if(!CT.kinds){ CT.kinds = {}; Object.keys(CONTRACT_KINDS).forEach(k => CT.kinds[k] = !CONTRACT_HIDDEN[k]); }
+  CT.tr = tr; CT.list = null; CT.segOf = segOf; CT.seg = 'all'; CT.toolsOnly = false;
+  if(!CT.kinds) CT.kinds = {};
   const fold = $('#ctfold');
   if(!fold) return;
   fold.addEventListener('toggle', () => { if(fold.open) drawContracts(); });
+  const button = $('#show-mcp-contracts');
+  if(button) button.onclick = () => {
+    CT.toolsOnly = true;
+    if(fold.open) drawContracts(); else fold.open = true;
+    fold.scrollIntoView({behavior: 'smooth', block: 'start'});
+  };
 }
 function ctSetSeg(seg){
   CT.seg = seg;
   const fold = $('#ctfold');
   if(fold && fold.open) drawContracts();
 }
+function ctKindEnabled(kind){
+  return CT.kinds[kind] ?? (!CONTRACT_HIDDEN[kind] || (kind === 'llmgw' && CT.tr.qualityRun === true));
+}
 function ctVisible(){
-  return CT.list.filter(c => CT.kinds[c.kind] !== false &&
+  return CT.list.filter(c => (CT.toolsOnly ? c.kind === 'mcp' && c.tool : ctKindEnabled(c.kind)) &&
     (CT.seg === 'all' || !CT.segOf || String(CT.segOf(c.ts)) === String(CT.seg)));
 }
 function drawContracts(){
@@ -203,8 +213,7 @@ function drawContracts(){
   });
 
   const filters = Object.keys(CONTRACT_KINDS).filter(k => cnt[k]).map(k =>
-    '<button type="button" class="ctf" data-k="' + k + '" aria-pressed="' + (CT.kinds[k] !== false) + '"' +
-    (CONTRACT_HIDDEN[k] ? ' title="по умолчанию скрыто — внутренняя кухня"' : '') + '>' +
+    '<button type="button" class="ctf" data-k="' + k + '" aria-pressed="' + ctKindEnabled(k) + '">' +
     esc(CONTRACT_KINDS[k]) + '<span class="n">' + cnt[k] + '</span></button>').join('');
 
   const route = edges.length ? '<ol class="ctroute">' + edges.map(e =>
@@ -227,17 +236,23 @@ function drawContracts(){
 
   const hidden = inSeg.length - vis.length;
   host.innerHTML =
-    '<div class="ctbar">' + filters +
+    '<div class="ctbar">' + (CT.toolsOnly ? '<b>Запросы и ответы MCP</b>' +
+      '<button type="button" class="foldbtn" id="ct-show-all-kinds">Все контракты</button>' : filters) +
       '<span class="headtools">' +
         '<button type="button" class="foldbtn" id="ctopen">раскрыть все</button>' +
         '<button type="button" class="foldbtn close" id="ctshut">свернуть все</button>' +
         '<button type="button" class="foldbtn dl" id="ctdl" title="видимые контракты одним JSON-файлом">скачать JSON</button>' +
       '</span></div>' +
-    '<div class="ctsum">' + vis.length + ' вызовов' + (hidden ? ' · ещё ' + hidden + ' скрыто фильтром' : '') +
-      ' · маршрут — пары «кто → кого» в порядке первого появления, нажмите пару, чтобы перейти к первому вызову</div>' +
+    '<div class="ctsum">' + (CT.toolsOnly ? 'Записей обмена с инструментами: ' + vis.length +
+      '. Один вызов может быть записан агентом, шлюзом и MCP-сервером.' :
+      vis.length + ' вызовов' + (hidden ? ' · ещё ' + hidden + ' скрыто фильтром' : '') +
+      ' · маршрут — пары «кто → кого» в порядке первого появления, нажмите пару, чтобы перейти к первому вызову') + '</div>' +
     route +
-    '<div class="ctlist">' + (rows || '<div class="empty">Под выбранные фильтры ничего не попало.</div>') + '</div>';
+    '<div class="ctlist">' + (rows || '<div class="empty">' + (CT.toolsOnly ?
+      'В выбранных записях нет контрактов вызова MCP-инструментов.' : 'Под выбранные фильтры ничего не попало.') + '</div>') + '</div>';
 
+  const showAll = host.querySelector('#ct-show-all-kinds');
+  if(showAll) showAll.onclick = () => { CT.toolsOnly = false; drawContracts(); };
   host.querySelectorAll('.ctf').forEach(b => b.onclick = () => {
     CT.kinds[b.dataset.k] = b.getAttribute('aria-pressed') !== 'true';
     drawContracts();

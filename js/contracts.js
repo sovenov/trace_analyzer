@@ -55,6 +55,114 @@ function afterMarker(msg, marker){
   return i < 0 ? null : msg.slice(i + marker.length).trim();
 }
 
+/* Susuwatari logs each side of the proxy separately under one request_id. */
+function addSusuwatariContracts(recs, add){
+  const app = 'aiagentscn-susuwatari-pod';
+  const calls = new Map();
+  recs.forEach(r => {
+    if(r.app !== app) return;
+    const id = r.raw && (r.raw.request_id || r.raw.requestId);
+    if(!id || id === 'null' || id === '(empty)') return;
+    const key = JSON.stringify([r.origTrace || r.traceId, id]);
+    const m = r.msg;
+    let call = calls.get(key);
+    if(!call){ call = {}; calls.set(key, call); }
+    if(m.startsWith('Входящий запрос chat-completions:')) call.request = r;
+    else if(m.startsWith('LLM ответ получен (')) call.response = r;
+    else if(m.startsWith('LLM-ответ распарсен (')) call.usage = r;
+    else if(m.startsWith('Запрос к upstream LLM:')) call.upstreamRequest = r;
+    else if(m.startsWith('Ответ upstream LLM:')) call.upstreamResponse = r;
+  });
+
+  const number = (record, re) => {
+    const m = record && re.exec(record.msg);
+    return m ? Number(m[1].replace(',', '.')) : null;
+  };
+  const timing = (request, response) => {
+    const sec = number(response, /длительность=(\d+(?:[.,]\d+)?)\s*с/);
+    const ms = sec != null ? Math.round(sec * 1000) : null;
+    return {ts: request ? request.ts : response.ts - (ms || 0),
+            end: response ? response.ts : null, ms: ms, status: number(response, /статус=(\d{3})\b/)};
+  };
+  const note = bits => ({note: bits.filter(Boolean).concat('тело в этих записях отсутствует').join(' · ')});
+  calls.forEach(call => {
+    const {request, response, usage, upstreamRequest, upstreamResponse} = call;
+    if(request || response || usage){
+      const evidence = [request, response, usage].filter(Boolean);
+      const from = evidence.some(r => /\bagent_id=aiagentscn-quality-arbiter(?=,|\s|$)/.test(r.msg))
+        ? 'aiagentscn-quality-arbiter' : 'клиент прокси';
+      const model = evidence.map(r => /\bmodel=([\w./:+-]+)/.exec(r.msg)).find(Boolean);
+      const bytes = number(response, /размер ответа=(\d+)\s+байт/);
+      const prompt = number(usage, /\bprompt_tokens=(\d+)\b/);
+      const completion = number(usage, /\bcompletion_tokens=(\d+)\b/);
+      add(Object.assign({kind: 'llmgw', from: from, to: app, method: 'POST', endpoint: '/chat/completions',
+        title: 'запрос к прокси LLM', src: app,
+        req: note([model && 'модель ' + model[1]]),
+        resp: response || usage ? note([!response && 'запись о завершении HTTP отсутствует', bytes != null && bytes + ' байт',
+          prompt != null && 'токены запроса: ' + prompt,
+          completion != null && 'токены ответа: ' + completion]) : null
+      }, timing(request || (!response ? usage : null), response)));
+    }
+    if(upstreamRequest || upstreamResponse){
+      const msg = (upstreamRequest || upstreamResponse).msg;
+      // Keep only the logged path; host, credentials, and query are not needed for this hop.
+      const match = /: ([A-Z]+) https?:\/\/[^/?#\s,]+(\/[^?#\s,]*)?/.exec(msg);
+      const requestBytes = number(upstreamRequest, /размер тела=(\d+)\s+байт/);
+      const responseBytes = number(upstreamResponse, /размер тела=(\d+)\s+байт/);
+      add(Object.assign({kind: 'llmgw', from: app, to: 'upstream LLM', method: match ? match[1] : '', endpoint: match && match[2] || '',
+        title: 'запрос прокси к модели', src: app,
+        req: note([requestBytes != null && requestBytes + ' байт']),
+        resp: upstreamResponse ? note([responseBytes != null && responseBytes + ' байт']) : null
+      }, timing(upstreamRequest, upstreamResponse)));
+    }
+  });
+}
+
+function addMemoryContracts(recs, add){
+  const turns = new Map();
+  recs.forEach(r => {
+    const published = r.app === 'aiagentscn-memory-aggregator' && r.msg.startsWith('Turn опубликован:');
+    const written = r.app === 'aiagentscn-chat-memory' && r.msg.startsWith('История:') && /\bturn=\S+.* записан$/.test(r.msg);
+    if(!published && !written) return;
+    const id = /\bturn=([^\s,]+)/.exec(r.msg);
+    if(!id || id[1] === 'null' || id[1] === '(empty)') return;
+    const key = JSON.stringify([r.origTrace || r.traceId, id[1]]);
+    const session = (/\bsession=([^\s,]+)/.exec(r.msg) || [])[1] || '';
+    let turn = turns.get(key);
+    if(!turn){ turn = {published: new Map(), written: new Map()}; turns.set(key, turn); }
+    const side = published ? turn.published : turn.written;
+    if(!side.has(session)) side.set(session, r);
+  });
+  const addTurn = (published, written) => {
+    const events = published && /\bevents=(\d+)\b/.exec(published.msg);
+    const ts = published ? published.ts : written.ts;
+    add({ts: ts, end: written ? written.ts : null, kind: 'flow',
+      from: published ? published.app : 'событие истории', to: written ? written.app : 'история диалога',
+      title: 'запись хода в историю', method: '', endpoint: '',
+      status: written ? 'записано' : 'опубликовано',
+      ms: published && written && written.ts >= ts ? written.ts - ts : null,
+      src: published ? published.app : written.app,
+      req: published ? {note: 'ход опубликован' + (events ? ' · событий: ' + events[1] : '')} : {},
+      resp: written ? {note: 'ход записан в историю'} : null});
+  };
+  const partialSession = session => !session || /(?:\.\.\.|…)$/.test(session);
+  turns.forEach(({published, written}) => {
+    published.forEach((entry, session) => {
+      if(partialSession(session) || !written.has(session)) return;
+      addTurn(entry, written.get(session));
+      published.delete(session);
+      written.delete(session);
+    });
+    // The publisher may abbreviate the session. Use the exact turn only when that leaves one candidate per side.
+    if(published.size === 1 && written.size === 1){
+      const [a] = published.entries(), [b] = written.entries();
+      if(partialSession(a[0]) || partialSession(b[0])) { addTurn(a[1], b[1]); return; }
+    }
+    published.forEach(r => addTurn(r, null));
+    written.forEach(r => addTurn(null, r));
+  });
+}
+
 function extractContracts(recs){
   const C = [];
   const add = o => {
@@ -64,6 +172,7 @@ function extractContracts(recs){
     return o;
   };
   const js = s => ({body: s, fmt: 'json'});
+  const flowApp = (recs.find(r => isLangflowApp(r.app)) || {}).app || 'alfagen-langflow';
   const usesGateway = recs.some(r => /\|\s*server=mcp_gateway|java-gateway\/gateway\/mcp/i.test(r.msg) ||
                                      (r.raw && /\/gateway\/mcp/i.test(String(r.raw.url || r.raw.path || ''))));
 
@@ -78,7 +187,7 @@ function extractContracts(recs){
 
   // first sighting of each langflow span, to date a response whose request line is missing
   const spanFirst = new Map();
-  recs.forEach(r => { const sp = r.raw && r.raw.span_id; if(sp && r.app === 'alfagen-langflow' && !spanFirst.has(sp)) spanFirst.set(sp, r.ts); });
+  recs.forEach(r => { const sp = r.raw && r.raw.span_id; if(sp && isLangflowApp(r.app) && !spanFirst.has(sp)) spanFirst.set(sp, r.ts); });
   const toolByReq = new Map();
   recs.forEach(r => { if(r.raw && r.raw.tool && r.raw.requestId && /mcp-server/.test(r.app)) toolByReq.set(r.raw.requestId, r.raw.tool); });
 
@@ -87,7 +196,7 @@ function extractContracts(recs){
   const integ = [];          // langflow integration-log hops, for de-duplicating the rest
   let lastCaddyInbound = null;
 
-  recs.forEach(r => {
+  withIntegrationBodies(recs).forEach(r => {
     const m = r.msg, app = r.app, raw = r.raw || {};
     const alfi = extractAlfiEvent(raw);
     if(alfi){
@@ -102,22 +211,23 @@ function extractContracts(recs){
 
     // ---------- langflow integration log: "[Target] Request|Response" + structured fields
     let im;
-    if(app === 'alfagen-langflow' && (im = /^\[([^\]]+)\] (Request|Response)$/.exec(m)) &&
+    if(isLangflowApp(app) && (im = /^\[([^\]]+)\] (Request|Response)$/.exec(m)) &&
        (raw.path || raw.url || raw.body != null || raw.response_body != null || raw.status_code != null)){
       const target = im[1];
       if(target === 'MCP' && /\//.test(raw.operation || '')) return;     // tools/list and the other handshakes
       // span_id is unique per outgoing call; responses drop `path`, so it cannot be part of the key
       const sp = raw.span_id || raw.spanId || '';
-      const key = target + '|' + (sp || (raw.message_id || raw.operation || raw.event_type || ''));
+      const key = app + '|' + target + '|' + (sp || (raw.message_id || raw.operation || raw.event_type || ''));
       if(im[2] === 'Request'){
         const h = rawPrefixed(raw, 'headers.');
-        const o = {ts: r.ts, kind: 'flow', from: 'alfagen-langflow', to: target, method: raw.method || 'POST',
-                   endpoint: raw.url || raw.path || '', src: 'alfagen-langflow · ' + target,
-                   req: {headers: h, body: raw.body != null ? String(raw.body) : null, fmt: 'json'}};
+        const body = r.integrationBody ?? raw.body;
+        const o = {ts: r.ts, kind: 'flow', from: app, to: target, method: raw.method || 'POST',
+                   endpoint: raw.url || raw.path || '', src: app + ' · ' + target,
+                   req: {headers: h, body: body != null ? String(body) : null, fmt: 'json'}};
         if(target === 'ACCESS'){
           o.from = h && (h.prev_agent || h.conversation_session_id) ? 'aiagentscn-agent-orchestrator' :
                    h && /ReactorNetty/i.test(h['user-agent'] || '') ? 'alfagen-strategy-api' : 'клиент';
-          o.to = 'alfagen-langflow';
+          o.to = app;
           o.title = /\/run\//.test(o.endpoint) ? 'запуск флоу' : 'входящий запрос';
         } else if(target === 'AlfaGen API'){
           o.kind = 'llm'; o.to = 'alfagen-gateway-api (LLM)';
@@ -145,42 +255,43 @@ function extractContracts(recs){
                    : target === 'Comod Webhook' ? {kind: 'flow', to: 'aiagentscn-queue-keeper', title: 'callback ' + (raw.event_type || ''), event: raw.event_type || ''}
                    : target === 'ARAG Gateway' ? {kind: 'rag', to: 'arag-gateway', title: 'поиск чанков'}
                    : target === 'Keycloak' ? {kind: 'auth', to: 'Keycloak', title: 'получение токена'}
-                   : target === 'ACCESS' ? {kind: 'flow', to: 'alfagen-langflow', title: 'входящий запрос'}
+                    : target === 'ACCESS' ? {kind: 'flow', to: app, title: 'входящий запрос'}
                    : {kind: 'flow', to: target, title: target};
-          o = add(Object.assign({ts: Math.min(r.ts, spanFirst.get(sp) || r.ts), from: target === 'ACCESS' ? 'клиент' : 'alfagen-langflow', method: raw.method || 'POST',
+           o = add(Object.assign({ts: Math.min(r.ts, spanFirst.get(sp) || r.ts), from: target === 'ACCESS' ? 'клиент' : app, method: raw.method || 'POST',
                    endpoint: raw.url || raw.path || '', integ: true,
-                   src: 'alfagen-langflow · ' + target, req: {note: 'запрос не попал в выгрузку (был раньше начала выгрузки)'}}, tg));
+                    src: app + ' · ' + target, req: {note: 'запрос в выгрузке не найден'}}, tg));
           integ.push(o);
         }
         pend.lfint.delete(key);
         o.status = raw.status_code != null ? +raw.status_code : o.status;
         o.ms = raw.operation_duration_ms != null ? +raw.operation_duration_ms : o.ms;
         o.end = r.ts;
-        o.resp = {headers: rawPrefixed(raw, 'response_headers.'),
-                  body: raw.response_body != null ? String(raw.response_body) : null, fmt: 'json'};
+         const body = r.integrationBody ?? raw.response_body;
+         o.resp = {headers: rawPrefixed(raw, 'response_headers.'),
+                   body: body != null ? String(body) : null, fmt: 'json'};
       }
       return;
     }
 
     // ---------- langflow access log, older dialect (python dicts inline)
-    if(app === 'alfagen-langflow' && m.lastIndexOf('[ACCESS] ->', 0) === 0){
+    if(isLangflowApp(app) && m.lastIndexOf('[ACCESS] ->', 0) === 0){
       const a = extractAccess(m, app);
       if(!a) return;
       if(a.phase === 'Request'){
         const hm = /headers=(\{[\s\S]*?\})\s+body=/.exec(m);
         const hs = hm ? safeJson(pyToJson(hm[1])) : null;
-        const o = add({ts: r.ts, kind: 'flow', to: 'alfagen-langflow', method: a.method, endpoint: a.path,
+        const o = add({ts: r.ts, kind: 'flow', to: app, method: a.method, endpoint: a.path,
                        from: /\/alfi\/run\//.test(a.path) ? 'aiagentscn-agent-orchestrator' :
                              /\/flows\//.test(a.path) ? 'клиент (UI langflow)' :
                              (hs && /ReactorNetty/i.test(hs['user-agent'] || '')) ? 'alfagen-strategy-api' : 'клиент',
-                       title: /\/run\//.test(a.path) ? 'запуск флоу' : 'входящий запрос', src: 'alfagen-langflow · ACCESS',
+                       title: /\/run\//.test(a.path) ? 'запуск флоу' : 'входящий запрос', src: app + ' · ACCESS',
                        req: {headers: hs, body: a.body, fmt: 'json'}});
         pend.access.push(o);
       } else {
         const i = pend.access.findIndex(o => o.endpoint === a.path);
         const o = i >= 0 ? pend.access.splice(i, 1)[0] :
-          add({ts: r.ts, kind: 'flow', from: 'клиент', to: 'alfagen-langflow', method: a.method, endpoint: a.path,
-               title: 'ответ langflow', src: 'alfagen-langflow · ACCESS', req: {note: 'запрос не попал в выгрузку'}});
+          add({ts: r.ts, kind: 'flow', from: 'клиент', to: app, method: a.method, endpoint: a.path,
+               title: 'ответ langflow', src: app + ' · ACCESS', req: {note: 'запрос не попал в выгрузку'}});
         const hm = /headers=MutableHeaders\((\{[\s\S]*?\})\)/.exec(m);
         o.status = a.code; o.end = r.ts; o.ms = r.ts - o.ts;
         o.resp = {headers: hm ? safeJson(pyToJson(hm[1])) : null, body: a.body, fmt: 'json'};
@@ -189,7 +300,7 @@ function extractContracts(recs){
     }
 
     // ---------- langflow → model: "[ASK LLM] Request|Response | … | headers: {…} | body: {…}"
-    if(app === 'alfagen-langflow' && m.lastIndexOf('[ASK LLM]', 0) === 0){
+    if(isLangflowApp(app) && m.lastIndexOf('[ASK LLM]', 0) === 0){
       const ph = /^\[ASK LLM\]\s*(Request|Response)/.exec(m);
       if(!ph) return;
       const hi = m.indexOf('headers:'), bi = m.indexOf('| body:');
@@ -199,9 +310,9 @@ function extractContracts(recs){
       if(ph[1] === 'Request'){
         const ids = (headers || '').match(/'messageId':\s*'([^']+)'/g) || [];
         const id = ids.length ? uuidIn(ids[ids.length - 1]) : null;      // the call's own id is the last one
-        const o = add({ts: r.ts, kind: 'llm', from: 'alfagen-langflow', to: 'alfagen-gateway-api (LLM)',
+        const o = add({ts: r.ts, kind: 'llm', from: app, to: 'alfagen-gateway-api (LLM)',
                        method: 'POST', endpoint: '/internal/llm/v1/chat/completions',
-                       title: 'вызов модели' + (model ? ' ' + model : ''), src: 'alfagen-langflow · ASK LLM',
+                       title: 'вызов модели' + (model ? ' ' + model : ''), src: app + ' · ASK LLM',
                        llmId: id, req: {headers: headers, hfmt: 'py', body: body, fmt: 'py'}});
         pend.ask.push(o);
       } else {
@@ -210,8 +321,8 @@ function extractContracts(recs){
         let i = id ? pend.ask.findIndex(o => o.llmId === id) : -1;
         if(i < 0) i = 0;
         const o = pend.ask.length ? pend.ask.splice(i, 1)[0] :
-          add({ts: r.ts, kind: 'llm', from: 'alfagen-langflow', to: 'alfagen-gateway-api (LLM)',
-               title: 'ответ модели', src: 'alfagen-langflow · ASK LLM', req: {note: 'запрос не попал в выгрузку'}});
+          add({ts: r.ts, kind: 'llm', from: app, to: 'alfagen-gateway-api (LLM)',
+               title: 'ответ модели', src: app + ' · ASK LLM', req: {note: 'запрос не попал в выгрузку'}});
         const tt = /total_tokens=(\d+)/.exec(m);
         o.end = r.ts; o.ms = r.ts - o.ts; o.status = 200;
         o.resp = {headers: headers, hfmt: 'py', body: body, fmt: 'py'};
@@ -222,26 +333,43 @@ function extractContracts(recs){
 
     // ---------- langflow → MCP: "[MCP -> {http}] | Request|Response | tool | … body=…"
     if(m.lastIndexOf('[MCP -> {http}]', 0) === 0){
-      const x = extractMcpHttp(m);
+      const x = extractMcpHttp(m, raw);
       if(!x || x.protocol) return;
+      const body = firstJsonAfter(m, '| body=');
+      const trace = r.origTrace || r.traceId;
       if(x.phase === 'Request'){
         const srv = (/\|\s*server=([\w.\-]+)/.exec(m) || [])[1] || '';
         const url = (/\|\s*url=(\S+)/.exec(m) || [])[1] || '';
-        add(Object.assign({ts: r.ts, kind: 'mcp', from: 'alfagen-langflow',
+        add(Object.assign({ts: r.ts, kind: 'mcp', from: isLangflowApp(app) ? app : flowApp,
                            to: /gateway/i.test(srv) || /\/gateway\/mcp/i.test(url) ? 'mcp-gateway' : (srv || 'MCP-сервер'),
                            method: 'POST', endpoint: url, title: 'tools/call ' + x.name, tool: x.name,
-                           src: 'alfagen-langflow · MCP', req: js(firstJsonAfter(m, '| body='))}, {}));
-        pend.mcp.push(C[C.length - 1]);
+                           src: (isLangflowApp(app) ? app : flowApp) + ' · MCP', req: js(body)}, {}));
+        pend.mcp.push({contract: C[C.length - 1], trace, app, callKey: x.callKey, rpcId: x.rpcId});
       } else {
-        const i = pend.mcp.findIndex(o => o.tool === x.name);
-        if(i < 0) return;
-        const o = pend.mcp.splice(i, 1)[0];
-        o.end = r.ts; o.ms = r.ts - o.ts; o.status = x.isError ? 'isError' : 200;
+        const candidates = pend.mcp.filter(p => p.trace === trace && p.app === app && p.contract.tool === x.name);
+        const match = matchMcpRequest(candidates, x);
+        const o = match ? match.contract : add({ts: r.ts, kind: 'mcp', from: app, to: 'MCP-сервер',
+          title: 'tools/call ' + x.name, tool: x.name, src: app + ' · MCP',
+          req: {note: 'соответствующий запрос в выгрузке не установлен'}});
+        if(match){
+          pend.mcp.splice(pend.mcp.indexOf(match), 1);
+          o.ms = r.ts - o.ts;
+        }
+        o.end = r.ts; o.status = x.isError ? 'isError' : 'ответ получен';
         o.resp = js(x.result);
       }
       return;
     }
 
+    if(app === 'mcp-gateway'){
+      const call = extractGatewayCall(m);
+      if(call?.method === 'tools/call' && call.tool){
+        add({ts: r.ts, kind: 'mcp', from: call.client || 'клиент MCP', to: app,
+          method: call.method, tool: call.tool, title: 'tools/call ' + call.tool, src: app,
+          req: call.body ? js(call.body) : {note: 'шлюз записал имя инструмента без тела запроса'}});
+        return;
+      }
+    }
     // ---------- MCP server side: "TOOL: name, PARAMETERS: {…}, … RESULT: {…}"
     if(/^TOOL:\s/.test(m)){
       const x = extractMcp(m);
@@ -252,13 +380,14 @@ function extractContracts(recs){
         open.openTool = false; open.end = r.ts; open.ms = x.ms != null ? x.ms : r.ts - open.ts;
         open.status = x.failed ? (x.statusCode || x.code || 'ошибка') : 'ok';
         open.resp = x.result ? js(x.result) : {note: 'ошибка ' + x.code};
-        if(x.params && (!open.req.body || open.req.body === '{}')) open.req = js(x.params);
+        if(x.params && !open.req?.body) open.req = js(x.params);
         return;
       }
-      add({openTool: !(x.result || x.code), ts: r.ts, kind: 'mcp', from: usesGateway ? 'mcp-gateway' : 'alfagen-langflow', to: app,
+      add({openTool: !(x.result || x.code), ts: r.ts, kind: 'mcp', from: usesGateway ? 'mcp-gateway' : flowApp, to: app,
            method: 'tools/call', endpoint: x.tool, title: 'tools/call ' + x.tool, tool: x.tool, ms: x.ms,
            status: x.failed ? (x.statusCode || x.code || 'ошибка') : 'ok', src: app,
-           req: js(x.params || '{}'), resp: x.result ? js(x.result) : {note: x.code ? 'ошибка ' + x.code : 'результат не записан'}});
+           req: x.params != null ? js(x.params) : {note: 'аргументы в выгрузке не записаны'},
+           resp: x.result ? js(x.result) : {note: x.code ? 'ошибка ' + x.code : 'результат не записан'}});
       return;
     }
     // MCP server → core service it calls on behalf of a tool
@@ -336,7 +465,7 @@ function extractContracts(recs){
     // the tool is named by the server's other records of the same request
     if(/mcp-server/.test(app) && m === 'Request' && raw.path){
       const tool = toolByReq.get(raw.requestId) || '';
-      add({ts: r.ts - Math.round((+raw.latency || 0) * 1000), end: r.ts, kind: 'mcp', from: usesGateway ? 'mcp-gateway' : 'alfagen-langflow',
+      add({ts: r.ts - Math.round((+raw.latency || 0) * 1000), end: r.ts, kind: 'mcp', from: usesGateway ? 'mcp-gateway' : flowApp,
            to: app, method: raw.method || 'POST', endpoint: raw.path, status: raw.status != null ? +raw.status : null,
            ms: raw.latency != null ? Math.round(+raw.latency * 1000) : null, title: tool ? 'tools/call ' + tool : 'MCP-запрос',
            tool: tool, src: app, req: {note: 'тело сервер не логирует' + (raw.user_agent ? ' · ' + raw.user_agent : '')},
@@ -346,7 +475,7 @@ function extractContracts(recs){
 
     // ---------- RAG gateway
     if(app.indexOf('arag') >= 0 && m.lastIndexOf('Chunks request with request=', 0) === 0){
-      add({ts: r.ts, kind: 'rag', from: 'alfagen-langflow', to: app, method: 'POST', endpoint: raw.url || '/chunks',
+      add({ts: r.ts, kind: 'rag', from: flowApp, to: app, method: 'POST', endpoint: raw.url || '/chunks',
            title: 'поиск чанков', src: app, req: {body: afterMarker(m, 'request='), fmt: 'py'}});
       return;
     }
@@ -379,7 +508,7 @@ function extractContracts(recs){
       const j = firstJsonAfter(m, 'received');
       if(!j) return;
       const ev = (/"event_type"\s*:\s*"(\w+)"/.exec(j) || [])[1] || '';
-      add({ts: r.ts, kind: 'flow', from: 'alfagen-langflow', to: app, method: 'POST', endpoint: '/api/v1/aiflow-response',
+      add({ts: r.ts, kind: 'flow', from: flowApp, to: app, method: 'POST', endpoint: '/api/v1/aiflow-response',
            title: 'callback ' + ev, event: ev, src: app, req: js(j)});
       return;
     }
@@ -449,7 +578,7 @@ function extractContracts(recs){
       if(ri < 0) return;
       const body = m.slice(ri + 13, m.lastIndexOf("']") > ri ? m.lastIndexOf("']") : undefined);
       const ev = (/type='(\w+)'/.exec(m) || [])[1] || '';
-      add({ts: r.ts, kind: 'flow', from: 'alfagen-langflow', to: app, method: 'POST', endpoint: '/api/v1/ai-flow/callback',
+      add({ts: r.ts, kind: 'flow', from: flowApp, to: app, method: 'POST', endpoint: '/api/v1/ai-flow/callback',
            title: 'callback ' + ev.toLowerCase(), event: ev.toLowerCase(), qkEvent: (/eventId='([^']+)'/.exec(m) || [])[1] || '',
            src: app, dupOfLangflow: true, alfiJob: (/jobId='([^']+)'/.exec(m) || [])[1] || '', req: js(body)});
       return;
@@ -578,7 +707,7 @@ function extractContracts(recs){
       return;
     }
     if(m.lastIndexOf('Request to LangFlow:', 0) === 0){
-      pend.toLf = add({ts: r.ts, kind: 'flow', from: app, to: 'alfagen-langflow', method: 'POST', endpoint: '/api/v1/run/…',
+      pend.toLf = add({ts: r.ts, kind: 'flow', from: app, to: flowApp, method: 'POST', endpoint: '/api/v1/run/…',
                        title: 'запуск флоу', src: app, fromStrategy: true,
                        req: {body: m.replace(/^Request to LangFlow:\s*/, ''), fmt: 'tostring'}});
       return;
@@ -680,14 +809,17 @@ function extractContracts(recs){
     }
   });
 
+  addSusuwatariContracts(recs, add);
+  addMemoryContracts(recs, add);
+
   // ---- de-duplicate hops logged at both ends, keeping the richer copy
   const near = (a, b, ms) => Math.abs(a.ts - b.ts) <= ms;
   const drop = new Set();
   C.forEach(c => {
     // langflow's integration log covers what the older/other dialects say about the same hop
     if(c.integ) return;
-    if(c.src === 'alfagen-langflow · ASK LLM' && c.llmId && integ.some(o => o.kind === 'llm' && o.llmId === c.llmId)) drop.add(c);
-    if(c.src === 'alfagen-langflow · MCP' && integ.some(o => o.kind === 'mcp' && o.tool === c.tool && near(o, c, 1500))) drop.add(c);
+    if(isLangflowApp(c.from) && c.src === c.from + ' · ASK LLM' && c.llmId && integ.some(o => o.kind === 'llm' && o.llmId === c.llmId)) drop.add(c);
+    if(isLangflowApp(c.from) && c.src === c.from + ' · MCP' && integ.some(o => o.kind === 'mcp' && o.tool === c.tool && near(o, c, 1500))) drop.add(c);
     if(c.dupOfLangflow && integ.some(o => o.to === 'aiagentscn-queue-keeper' && o.event === c.event && near(o, c, 3000))) drop.add(c);
     if(c.dupOfLangflow && c.alfiJob){
       const published = C.find(o => o.kafka && o.alfiJob === c.alfiJob && o.event === c.event &&
@@ -695,14 +827,14 @@ function extractContracts(recs){
       if(published){ published.resp = {note: 'публикация в Kafka подтверждена получением события в queue-keeper'}; drop.add(c); }
     }
     // strategy's own copy of the langflow run, when langflow logged the run itself
-    if(c.fromStrategy && C.some(o => o !== c && o.to === 'alfagen-langflow' && /\/run\//.test(o.endpoint || '') &&
-                                     o.src.indexOf('alfagen-langflow') === 0 && near(o, c, 3000))) drop.add(c);
+    if(c.fromStrategy && C.some(o => o !== c && isLangflowApp(o.to) && /\/run\//.test(o.endpoint || '') &&
+                                     o.src.startsWith(o.to + ' · ') && near(o, c, 3000))) drop.add(c);
     // the orchestrator's "calling the agent" when caddy logged that very request
     if(c.orchAgent && C.some(o => o.src.indexOf('proxy-caddy') >= 0 && /^агент /.test(o.to) && near(o, c, 3000))) drop.add(c);
   });
 
   // ---- bodies nobody logged but a neighbour did
-  const lfRun = C.find(c => c.to === 'alfagen-langflow' && c.req && c.req.body && /"comod"\s*:/.test(c.req.body));
+  const lfRun = C.find(c => isLangflowApp(c.to) && c.req && c.req.body && /"comod"\s*:/.test(c.req.body));
   C.forEach(c => {
     if(c.wantRebuild && lfRun){
       const o = safeJson(lfRun.req.body);

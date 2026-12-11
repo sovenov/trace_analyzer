@@ -335,7 +335,8 @@ function renderTabs(){
       '<span class="tid">' + esc(l.id) + '</span>' +
       (l.repeat ? '<span class="trep" title="одно и то же обращение, отправленное повторно">' +
                   '↻ ' + esc(l.repeat) + '</span>' : '') +
-      (l.q ? '<span class="tq">- ' + esc(l.q) + '</span>' :
+     (t.qualityRun ? '<span class="tq">- Прогон оценки качества</span>' :
+        l.q ? '<span class="tq">- ' + esc(l.q) + '</span>' :
        t.meta.inbound ? '<span class="tq tnotext">- текст сообщения не записан</span>' : '') +
       (l.cus ? '<span class="tcus">- ' + esc(l.cus) + '</span>' : '') +
       (l.fio ? '<span class="tfio">- ' + esc(l.fio) + '</span>' : '') +
@@ -468,8 +469,8 @@ function renderReport(){
   // the client profile carries the name in pieces, and not every dump has all three
   const fio = [ctx.lastName, ctx.firstName, ctx.middleName].filter(Boolean).join(' ').trim()
               || (ctx.nickname || '').trim();
-  const idcells = [
-    ['traceId', tr.traceId],
+  const systemCell = ['system_id', (m.systemIds || []).slice(0, 3).join(' · ') || '—'];
+  const clientCells = [
     ['messageId', m.messageId || '—'],
     ['ФИО', fio || '—'],
     ['cus', (tr.userQ && tr.userQ.cus) || ctx.cus || '—'],
@@ -480,17 +481,30 @@ function renderReport(){
     // channel_id (UAI_CHAT, AIAD_CHAT…) and the client app it came from (AM, MT, NEW_CLICK…)
     ['канал', [ctx.sourceChannel || (tr.userQ && tr.userQ.channel), ctx.channelApp]
                 .filter(Boolean).filter((v, i, a) => a.indexOf(v) === i).join(' · ') || '—'],
-    ['system_id', (m.systemIds || []).slice(0, 3).join(' · ') || '—'],
+    systemCell,
     // selectedSkill / selectedChip exist only when the client started from a skill or a chip;
     // a question typed by hand carries neither
     ['скилл клиента', [ctx.selectedSkill ? 'скилл ' + ctx.selectedSkill : '', ctx.selectedChip ? 'чип ' + ctx.selectedChip : '']
                         .filter(Boolean).join(' · ') || (ctx.profileSeen ? 'не выбран' : '—')],
     ['устройство', ctx.deviceModel || (tr.userQ && tr.userQ.os) || '—'],
-    ['сегмент', ctx.segment || (tr.userQ && tr.userQ.segment) || '—'],
+    ['сегмент', ctx.segment || (tr.userQ && tr.userQ.segment) || '—']
+  ];
+  const qa = tr.quality;
+  const targetCells = (tr.qualityRun && qa?.evaluatedTraceIds || []).map(id => {
+    const target = STATE.traces.findIndex(t => !t.qualityRun &&
+      (t.traceId === id || (t.linked || []).some(link => link.traceId === id)));
+    const status = target < 0 ? 'В выгрузке только ссылка арбитра' :
+      '<button type="button" class="foldbtn" data-evaluated-trace="' + target + '">Открыть записи</button>';
+    return ['Оцениваемый traceId (Langfuse)', id, status];
+  });
+  const idcells = [
+    [tr.qualityRun ? 'traceId прогона арбитра' : 'traceId', tr.traceId],
+    ...(tr.qualityRun ? [...targetCells, systemCell, ['MCP по вопросу клиента', 'По этому прогону определить нельзя']] : clientCells),
     ['начало', m.from ? m.from.toLocaleString('ru-RU') : '—'],
     ['длительность', (m.durationMs / 1000).toFixed(1) + ' с']
   ].filter(Boolean).concat((tr.linked || []).length ? [['связанные traceId', tr.linked.map(l => l.traceId + ' (' + l.what + ')').join('\n')]] : [])
-  .map(p => '<div class="idcell"><dt>' + esc(p[0]) + '</dt><dd>' + esc(p[1]) + '</dd></div>').join('');
+  .map(([label, value, status]) => '<div class="idcell"><dt>' + esc(label) + '</dt><dd>' + esc(value) +
+    (status ? '<div class="meta">' + status + '</div>' : '') + '</dd></div>').join('');
 
   // verdict / stats / answer are rendered from a source so they can be swapped per request
   const verdictHtml = f =>
@@ -575,9 +589,9 @@ function renderReport(){
     '<div class="stats">' + cards.map(statCard).join('') + '</div></div>';
   const statsHtml = (st, label) => '<div class="stats">' + [
     ['зап. в трейсе', st.records, ''],
-    ['ходов LLM', st.llm, ''],
+    [tr.qualityRun ? 'ходов LLM арбитра' : 'ходов LLM', st.llm, ''],
     ['саб-агентов', st.subs, ''],
-    ['вызовов MCP', st.mcp, st.mcp === 0 ? 'hl' : ''],
+    [tr.qualityRun ? 'вызовов MCP в прогоне арбитра' : 'вызовов MCP', st.mcp, !tr.qualityRun && st.mcp === 0 ? 'hl' : ''],
     ['ходов в core', st.core || 0, ''],
     ['чанков RAG', st.rag, ''],
     ['секунд', st.seconds.toFixed(1), '']
@@ -816,7 +830,6 @@ function renderReport(){
   // ---- quality pipeline: the nightly verdict on this conversation. It runs hours after
   // the trace closes, so it gets a section of its own rather than rows in the chronicle,
   // where it would stretch the time scale past everything that actually happened.
-  const qa = tr.quality;
   const qualityBlock = (() => {
     if(!qa) return '';
     // a dump can catch the pipeline at any point, so most of these are routinely absent —
@@ -847,7 +860,7 @@ function renderReport(){
       verdicts.push({level: 'ok', text: 'Ответ принят автоматически и опубликован как few-shot пример' +
         (qa.autoAccept.store ? ' в <code>' + esc(qa.autoAccept.store) + '</code>' : '') + '.'});
     }
-    if(qa.score == null && qa.rawScore == null){
+    if(qa.records && qa.score == null && qa.rawScore == null && !(qa.results || []).length){
       verdicts.push({level: 'note', text: qa.arbiterDone
         ? 'Арбитр отработал' + (qa.strategy ? ' по стратегии <code>' + esc(qa.strategy) + '</code>' : '') +
           ', но числовой оценки не выставил.'
@@ -865,25 +878,64 @@ function renderReport(){
       '<span class="qapp">' + esc(st.app.replace(/^aiagentscn-quality-/, '')) + '</span>' +
       '<span class="qtext">' + esc(st.text) + '</span></div>').join('') + '</div>' : '';
 
-    const scoreHint = qa.score != null ? 'оценка ' + qa.score + (qa.kind ? ' · ' + qa.kind : '') + ' · ' : '';
+    const results = (qa.results || []).map(result => {
+      const summary = [
+        result.evaluatedTraceId ? 'Оцениваемый traceId ' + result.evaluatedTraceId : 'Оценка навыка',
+        result.itemId ? 'задание ' + result.itemId : null,
+        result.status,
+        result.aggregateScore != null ? 'итоговая оценка ' + result.aggregateScore : null,
+        result.successfulMetrics != null ? 'метрик рассчитано ' + result.successfulMetrics +
+          (result.metricsCount != null ? ' из ' + result.metricsCount : '') : null,
+        result.errorsCount != null ? 'ошибок ' + result.errorsCount : null,
+        result.seconds != null ? fmtMs(+result.seconds * 1000) : null
+      ].filter(Boolean);
+      const metrics = result.metrics.length ? '<table class="raw"><thead><tr><th>Рубрика</th>' +
+        '<th>Оценка</th><th>Исходный балл</th><th>Время</th></tr></thead><tbody>' +
+        result.metrics.map(metric => '<tr><td><code>' + esc(metric.name) + '</code></td><td>' +
+          esc(metric.score ?? '—') + '</td><td>' + esc(metric.rawScore ?? '—') + '</td><td>' +
+          esc(metric.seconds != null ? fmtMs(+metric.seconds * 1000) : '—') + '</td></tr>').join('') +
+        '</tbody></table>' : '';
+      return '<div class="qsteps"><div class="qstep"><span class="qtext">' +
+        summary.map(esc).join(' · ') + '</span></div>' + metrics + '</div>';
+    }).join('');
+    const score = (qa.results || []).length === 1 ? qa.results[0].aggregateScore ?? qa.score : qa.score;
+    const scoreHint = score != null ? 'оценка ' + score + (qa.kind ? ' · ' + qa.kind : '') + ' · ' : '';
     return foldSection('quality', 'Оценка качества',
-      esc(scoreHint) + 'ночной прогон quality-пайплайна — идёт через несколько часов после разговора, ' +
-      'поэтому в хронику и длительность трейса не входит',
+      esc(scoreHint) + (tr.qualityRun ? 'результаты прогона арбитра' :
+        'результаты оценки диалога'),
       cells +
       (verdicts.length ? '<div class="verdict">' +
         verdicts.map(x => '<div class="finding ' + x.level + '"><span class="dot"></span><div>' + x.text + '</div></div>').join('') +
         '</div>' : '') +
-      steps);
+      results + steps);
   })();
 
+  const dialogue = qa?.dialogue;
+  const dialogueBlock = dialogue ? '<div class="section" id="judge-dialogue">' +
+    '<div class="section-head"><h2>Переписка из промптов арбитра</h2></div>' +
+    '<div class="rawbar"><input type="search" aria-label="Найти вопрос в переписке" placeholder="Найти вопрос в переписке"></div>' +
+    [['Запросы для оценки', dialogue.current], ['Предыдущая история', dialogue.history]]
+      .filter(([, pairs]) => pairs.length).map(([label, pairs]) =>
+        '<details class="pay qsteps" data-dialogue-group><summary>' + esc(label) + ' · ' + pairs.length + '</summary>' +
+        pairs.map(pair => '<details class="pay" data-dialogue-pair><summary>' + esc(pair.question) + '</summary>' +
+          answerBodyHtml(null, pair.answer) + '</details>').join('') + '</details>').join('') +
+    '<p class="meta" data-no-matches hidden>Совпадений нет.</p></div>' : '';
   host.innerHTML =
     '<div class="dossier">' +
-      '<div class="eyebrow">О чём спросили' + (multiQ ? ' — запросов: ' + questions.length : '') + '</div>' +
-      qBlock +
+      '<div class="eyebrow">' + (tr.qualityRun ? 'Прогон оценки качества' :
+        'О чём спросили' + (multiQ ? ' — запросов: ' + questions.length : '')) + '</div>' +
+      (tr.qualityRun ? '' : qBlock) +
       '<div class="idbar">' + idcells + '</div>' +
+      (tr.qualityRun ? '<p>События и счётчики относятся к работе арбитра. ' +
+        'Для проверки CUS, запроса к MCP и ответа инструмента нужны логи обработки самого сообщения клиента.</p>' : '') +
     '</div>' +
+    dialogueBlock +
     (multiQ ? segTabs : '') +
-    verdictBlock +
+    (tr.qualityRun ? '' : '<div class="section"><div class="section-head"><h2>Вызовы MCP</h2>' +
+      '<span class="hint">' + (tr.stats.mcp ? 'Подтверждено вызовов в traceId · ' + tr.stats.mcp : 'В хронике нет подтверждённых вызовов') + '</span>' +
+      '<button type="button" class="foldbtn" id="show-mcp-contracts">Запросы и ответы MCP</button></div></div>') +
+    (tr.findings.length ? verdictBlock : '') +
+    (tr.qualityRun ? qualityBlock : '') +
     statsBlock +
     subInv +
     mcpInv +
@@ -902,9 +954,9 @@ function renderReport(){
         '<div class="meta" style="margin-top:4px">' + esc(g.sample.replace(/\s+/g, ' ').slice(0, 260)) + '</div>' +
         '</div></div>').join('') + '</div></div>' : '') +
     contractsSection(tr) +
-    answerBlock +
+    (tr.qualityRun ? '' : answerBlock) +
     tokBlock +
-    qualityBlock +
+    (tr.qualityRun ? '' : qualityBlock) +
     '<details class="section" id="rawfold"><summary class="section-head"><h2>Сырые записи</h2>' +
       '<span class="hint">' + tr.records.length + ' шт. в этом трейсе — нажмите, чтобы раскрыть</span></summary>' +
       '<div class="rawbar">' +
@@ -912,6 +964,23 @@ function renderReport(){
         '<select id="fapp"></select><select id="flvl"></select>' +
       '</div><div id="rawtable"></div></details>';
 
+  host.querySelectorAll('[data-evaluated-trace]').forEach(b => b.onclick = () => openTrace(+b.dataset.evaluatedTrace));
+  const search = host.querySelector('#judge-dialogue input');
+  if(search) search.oninput = () => {
+    const query = search.value.trim().toLowerCase();
+    let matches = 0;
+    host.querySelectorAll('[data-dialogue-group]').forEach(group => {
+      let count = 0;
+      group.querySelectorAll('[data-dialogue-pair]').forEach(pair => {
+        pair.hidden = !pair.querySelector('summary').textContent.toLowerCase().includes(query);
+        if(!pair.hidden) count++;
+      });
+      group.hidden = count === 0;
+      group.open = Boolean(query && count);
+      matches += count;
+    });
+    host.querySelector('[data-no-matches]').hidden = matches > 0;
+  };
   wireContracts(tr, segOf);
   wireChronicle();
   wireFolds();
